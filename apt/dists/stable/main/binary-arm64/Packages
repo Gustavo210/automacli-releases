@@ -1,25 +1,5 @@
 Package: automacli
 Architecture: arm64
-Version: 0.6.1
-Priority: optional
-Section: devel
-Maintainer: Gustavo210 <noreply@github.com>
-Installed-Size: 163654
-Depends: git
-Recommends: docker-ce | docker.io
-Filename: pool/main/a/automacli/automacli_0.6.1_arm64.deb
-Size: 54998936
-MD5sum: 107903e27b75a3a58b7aa84435214cff
-SHA1: bfdc673b62ac75c765568fa259aa781cdea31b70
-SHA256: a7bc75fd0e2924b2f597ef3e5f842787d707af5b653c57ad106dd878801ae9ed
-SHA512: a67bc75a0bde71cdf2b3bee1273e9f71e37e5ea7568a037457cdbe261966f671f605822d41d3cd67481fb1cce142a45ad30e890348ab94e0ce2c6f752950392c
-Homepage: https://github.com/Gustavo210/automacli-releases
-Description: Várias branches do mesmo repositório lado a lado, cada uma com sua stack
- Docker isolada em portas próprias. Traz o Node.js embutido.
-License: MIT
-
-Package: automacli
-Architecture: arm64
 Version: 0.7.0
 Priority: optional
 Section: devel
@@ -53,6 +33,26 @@ MD5sum: 929585bb0020ad689608c665e34c8859
 SHA1: d230fca3a07a78a78e2f0fd6b78977e50d250457
 SHA256: 199493d3e93cce858ef0e6291049389f5d83591b5a9ba20be73ad27163e016bd
 SHA512: 4ceb9af77ccb564922cab6bfd9dad4a330a9b4fd87950824d5be484380aa2c4eed0dc4fad20c851dd0dad5da8ba319db081cec61636c7c0a497303d791ad754d
+Homepage: https://github.com/Gustavo210/automacli-releases
+Description: Várias branches do mesmo repositório lado a lado, cada uma com sua stack
+ Docker isolada em portas próprias. Traz o Node.js embutido.
+License: MIT
+
+Package: automacli
+Architecture: arm64
+Version: 0.8.0
+Priority: optional
+Section: devel
+Maintainer: Gustavo210 <noreply@github.com>
+Installed-Size: 170065
+Depends: git
+Recommends: docker-ce | docker.io
+Filename: pool/main/a/automacli/automacli_0.8.0_arm64.deb
+Size: 58073142
+MD5sum: b856d1fd60391e04509fbddf4716eb96
+SHA1: 1e480df67e5a283c3ceb639e9ff839f004629543
+SHA256: 1a5e657ba6a196546373859d828915449dfedffa9b06e3e733fb262d0fa638d6
+SHA512: e2155842e22af3087cdeb3963a2cca141e60fc184aa17aeff46bae68e338852be413459e4b237cb818db37476674402db698add541bee632857dfd5cb9c5d107
 Homepage: https://github.com/Gustavo210/automacli-releases
 Description: Várias branches do mesmo repositório lado a lado, cada uma com sua stack
  Docker isolada em portas próprias. Traz o Node.js embutido.
