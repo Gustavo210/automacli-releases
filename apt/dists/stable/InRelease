@@ -1,0 +1,51 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64 arm64
+Codename: stable
+Components: main
+Date: Wed, 02 Dec 2026 14:42:25 +0000
+Description: automacli: várias branches, várias stacks, uma máquina
+Label: automacli
+Origin: automacli
+Suite: stable
+MD5Sum:
+ ba03f59e2152101109af1c6540b29e9c              219 Release
+ eb5abe8af8077a36dda0ae0843650913             2454 main/binary-amd64/Packages
+ 00eadd7d0cff1a38a5b747d06dbf23d3              990 main/binary-amd64/Packages.gz
+ 891ed564557b10d167fcba6b5e3df677             2388 main/binary-arm64/Packages
+ 32a93eeff99fa005dabef7a580615d31              966 main/binary-arm64/Packages.gz
+SHA1:
+ b4f5813e4084877af7785ef04dd767d17b754c17              219 Release
+ 162a20bec8cc62938c01ad6c196ba53807b379b0             2454 main/binary-amd64/Packages
+ 2ae83fe17e861a7d81f064e2ead48e5ed7539edd              990 main/binary-amd64/Packages.gz
+ dd139130f30678a682e9f3eb5edaaa831f799ca2             2388 main/binary-arm64/Packages
+ 0bc33d7e051f206c289d99c4492fa6c9a1b980dc              966 main/binary-arm64/Packages.gz
+SHA256:
+ 4402c317bfca69ee9b22b9b4d805cdd49073afb1bb65b0817779de78f33e766b              219 Release
+ 2b9825b5a778b03b8d0f08111ff3298742e3e318872922db211fa3aada604624             2454 main/binary-amd64/Packages
+ fa515715cedf637e134734777723f327aedabc52588f164902fb23cfe611efc8              990 main/binary-amd64/Packages.gz
+ c1a8901dd00a8d7d11e58ae540db19ce4c5b80f719c219ff96267f3ff1a1da5c             2388 main/binary-arm64/Packages
+ c52d8871e0b8f6f6019364291cea268b5d42a806218ccc821e0fe570de0cdf00              966 main/binary-arm64/Packages.gz
+SHA512:
+ b14af24c7a589136e10b2dd702252042247d0dbcdf35c992d59e38368b15b6f686becc256e1cd5d82c5a9c33f382bd42acfedfdf17118fa358ffda7c3918c1da              219 Release
+ 2c7b82a79ac7cead8e88f8eb86bd64e89e538b6f820bd6cf8a35a739ac203d5d1dde0fde7af6f40144481a07a7d9258f2dc34b2c263f353856fa57d2a668c503             2454 main/binary-amd64/Packages
+ b7d7090e6ec8328e034074aaf811a4ba128bf08576d8b4acf0601e1d8c8ab05b5b2f6c851c9c0d7d0c0589ea98697097d5c14c6911ecc3e33c164574078cc1c9              990 main/binary-amd64/Packages.gz
+ 27553fb9fcfb51677b0f2908ade282c4e1683a65ff861521c2c281d425eda3fc660cb548b9063068378a5a5db8b6e6a069f25ca9d3a8f7caf7177cd211da7634             2388 main/binary-arm64/Packages
+ 7613ec37ef3052c697537b8269151e0bea599df80f7dbfaa890e757a77d40dd66a5789174ce3fc8cff4944c5a4586cbed6ee19c46c48e74729aada7a99ec9fa1              966 main/binary-arm64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEHCd6DTVpNmDWBEMfsQhKhqHNbqMFAmsQLlEACgkQsQhKhqHN
+bqPkHRAAnNhdQ0xX2xvJMB/hoOIN7Ehm+7JgukVhHMjdKYECTfn/3N1T8L1F5E1k
+qxta1HG2a3qg4eFnvTOUngRIPQ6DFvw7Lio/GyHAkc6+M/rgSx7iyR9qne5exKDA
+DpiTOW4Z80MRYKAH33eSU5MbMcGpjvjLpnaHPpaEFtVi/elCm105uOnuIUKCanuJ
+k+nX12ZBeG2b/xYZZurZeDpdm3zAPQap4KbQRfoNrIgUI0fb1wodF/h3pk3olY2Y
+1LLBakUaMFWWAhPoj+RySixtxpfo67z1nL3m/48nOY0Pak/yM9f/kPjWnu6owpGJ
+tDVHGciDNDc91LTRHggzh4ZQ5OU9pLX6DjlCjc937dRk9JnoEfDNfYZSw3ghHY5n
+1f18Yb5pmM7SC5gAk1//LV68nM02h2RZU24sJSoFKx2V9j+DEeVIHOAm6ihRzmYa
+r4mail+xnjP4tAe8+UqWzwaEMSgaEnNEj1jTfdkB2jvKg3L+MLckW4mDLN9a+ofY
+xs75AxoDXVKHmkghp6S3h+HiJ6VIO4U5RvEcEGOxpnGKGVqOdf/XiXssElH70yz6
+fE99L7r8ujmBPNIE3BPXudIuN67483PQjBICMZ19fBxuaCRw+cNsiVERvCR78MJa
+Onoyyn8GLYgzeuM9L+qM78c858/S/VA08B1EDzrD+M7cx1bbfY4=
+=WQep
+-----END PGP SIGNATURE-----

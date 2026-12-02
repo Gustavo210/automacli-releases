@@ -1,0 +1,3011 @@
+---
+url: https://gustavo210.github.io/automacli-releases/por-que.md
+---
+
+# Por que o automacli?
+
+Quem precisa de várias branches no ar ao mesmo tempo costuma chegar em uma destas três respostas: um checkout só com
+scripts à mão, `git worktree`, ou uma ferramenta que cuide do ambiente inteiro. As duas primeiras resolvem a parte do
+**código**. O problema de verdade está no que fica em volta do código: dependências instaladas, portas publicadas,
+bancos com dados, arquivos que o git não versiona e o custo de limpar tudo depois.
+
+É esse "em volta" que o automacli automatiza.
+
+## O que uma branch precisa para rodar
+
+Uma branch de um projeto com Docker não é só a árvore de arquivos. Para ela subir, é preciso:
+
+| Peça | Exemplo | De onde vem |
+|---|---|---|
+| **Código** | a branch `feat/pagamentos` | git |
+| **Dependências** | `node_modules`, `vendor`, `.venv` | `pnpm install`, `composer install`, `pip install` |
+| **Portas livres** | `3000`, `4000`, `8080` | ninguém mais pode estar usando |
+| **Serviços com estado** | Postgres, Redis, OpenSearch, SQS | um compose, volumes, seeds |
+| **Arquivos não versionados** | `.env`, scripts pessoais, instruções do agente | você, de novo, em cada cópia |
+| **Limpeza** | parar containers, apagar volumes, remover o diretório | você, quando lembrar |
+
+Cada abordagem abaixo cobre uma fatia diferente dessa tabela.
+
+## Um checkout e scripts manuais
+
+É o ponto de partida de quase todo time: um clone, `git checkout` para trocar de branch e, com o tempo, um
+`clone-task.sh` que copia o repositório e troca as portas com `sed`.
+
+O que funciona:
+
+* Não exige nada além de git e do próprio compose.
+* Um script simples resolve o primeiro caso de uso em uma tarde.
+
+Onde quebra:
+
+* **Portas na mão.** O script precisa saber todas as portas publicadas pela stack e escolher um deslocamento que não
+  colida com nenhuma outra cópia. Com `extends`, `include` e variáveis no compose, a lista muda sem avisar. O automacli
+  lê as portas com `docker compose config` e reserva um [slot](como-funciona.md#_2-slot) livre, pulando os que colidiriam com
+  outra task ([port is already allocated](solucao-de-problemas.md#port-is-already-allocated-ao-subir-a-stack)).
+* **Edita o que é do repositório.** Trocar portas com `sed` nos arquivos compose e no `.env` suja o `git status` e
+  vira conflito no próximo rebase. O automacli gera um [override](como-funciona.md#_4-override) ao lado e o esconde
+  em `.git/info/exclude`.
+* **Uma instalação por cópia.** Cada clone novo repete `pnpm install`, `composer install` e o download de imagens.
+  O automacli copia a task a partir do repo base por [snapshot ou reflink](requisitos.md): segundos, com
+  `node_modules` e `vendor` já no lugar e sem gastar disco até os arquivos divergirem.
+* **Um banco por cópia, ou um banco brigando com o outro.** Ou cada cópia sobe o seu Postgres (e cada um precisa de
+  porta, volume e seed), ou todas apontam para o mesmo e a primeira a dar `docker compose down` derruba o das outras. Os
+  [serviços compartilhados](como-funciona.md#_5-servicos-compartilhados) rodam uma vez, a partir do repo base, e,
+  no modo padrão, nenhuma task consegue derrubá-los.
+* **O script é de uma pessoa.** Ele conhece um repositório, uma máquina e um jeito de trabalhar. Quando alguém novo
+  entra, recebe o script por mensagem e descobre as pegadinhas sozinho. No automacli o que varia entre projetos fica em
+  um [perfil YAML](perfil.md) versionável; o resto é descoberto.
+* **Ninguém sabe o que está no ar.** Sem um lugar que liste as cópias, os slots e o consumo de cada uma, a máquina
+  acumula stacks esquecidas. O [monitor](monitor.md) mostra cada task com o estado do PR, CPU, memória e disco real, e
+  `automacli branches` remove uma task derrubando a stack dela antes.
+
+## git worktree
+
+`git worktree add ../feat-pagamentos feat/pagamentos` cria um segundo diretório de trabalho ligado ao mesmo `.git`.
+É a resposta certa para a pergunta "como ter duas branches abertas ao mesmo tempo", e o automacli não tenta
+substituí-la nesse ponto.
+
+O que funciona:
+
+* Faz parte do git, sem instalar nada.
+* A segunda árvore nasce em segundos e compartilha objetos, refs e stashes com a primeira.
+* Perfeito para olhar um PR, fazer um cherry-pick ou comparar dois estados do código.
+
+Onde para:
+
+* **Só o código vem junto.** `node_modules`, `vendor` e `.venv` não são versionados, então cada worktree começa vazia
+  e precisa de um install. Com pnpm e o store quente ele é barato em disco (hard links) e leva o tempo de linkar os
+  arquivos; com Composer, pip, npm ou yarn clássico é uma cópia inteira dos pacotes. A task do automacli nasce de um
+  snapshot do repo base: as dependências já estão lá, em blocos compartilhados.
+* **Portas continuam fixas.** O compose de cada worktree publica as mesmas portas; a segunda stack falha com
+  `port is already allocated`. Resolver isso é voltar aos scripts manuais do item anterior.
+* **Um banco por worktree, ou um banco brigando com o outro.** Cada worktree é um projeto compose com seus volumes,
+  então ou cada uma sobe o seu Postgres, ou todas apontam para o mesmo e qualquer `docker compose down` derruba o
+  das outras. O automacli roda os serviços com estado uma vez, a partir do repo base, fora da stack de cada task.
+* **Arquivos não versionados ficam para trás.** O `.env`, o `CLAUDE.local.md` e o script que você usa todo dia não
+  acompanham a worktree. Os [templates](instalacao.md#estrutura-do-diretorio-de-configuracao) do automacli entram em
+  toda task no mesmo caminho, automaticamente.
+
+O que o automacli faz a mais, sem que isso seja falha do worktree, que nunca se propôs a cuidar de ambiente: slot e
+override gerados, [isolamento](isolamento.md) por slice systemd com teto de memória, e o [monitor](monitor.md)
+registrando o que está no ar e quem foi morto por falta de memória. Nos dois casos vale uma branch por vez: o git
+recusa a mesma branch em duas worktrees, e o automacli cria um diretório por branch.
+
+Se o seu projeto não tem Docker e as dependências instalam em segundos, `git worktree` basta. O automacli entra
+quando a stack em volta do código pesa mais do que o código.
+
+## Lado a lado
+
+| | Checkout + scripts | `git worktree` | automacli |
+|---|---|---|---|
+| Diretório por branch | o script copia | sim | sim, task por branch |
+| Tempo até a branch rodar | clone + install | install | segundos (snapshot ou reflink) |
+| Dependências instaladas | de novo em cada cópia | de novo em cada worktree | vêm do repo base |
+| Disco por branch | uma cópia inteira | só o código, mais o install | só o que a branch muda |
+| Portas | calculadas no script | colidem | slot por task, override gerado |
+| Arquivos do repositório | editados com `sed` | intactos | intactos, override fora do git |
+| Banco, cache e busca | um por cópia, ou briga | um por worktree | uma instância, compartilhada e protegida |
+| `.env` e arquivos pessoais | copiar à mão | copiar à mão | templates em toda task |
+| Limite de memória | não | não | slice systemd por slot |
+| Visibilidade do que está no ar | `docker ps` | `git worktree list` | monitor HTTP e MCP |
+| Limpeza | à mão | `git worktree remove` | `branches` para a stack e apaga a task |
+| Configuração por projeto | um script por repositório | nenhuma | um perfil YAML, descoberto quando falta |
+
+## Quando não vale a pena
+
+* O repositório não tem stack Docker e as dependências instalam em segundos: `git worktree` resolve.
+* Você trabalha sempre em uma branch por vez e troca pouco: um checkout basta.
+* O disco das tasks não suporta reflink nem btrfs: o automacli continua funcionando, caindo para `git clone --reference` (e, sem repo base, `git clone`), mas a
+  vantagem de tempo e disco diminui. Veja o que a sua máquina tem com `automacli doctor` em
+  [Requisitos e ambiente](requisitos.md).
+
+## Para seguir
+
+* [Como funciona](como-funciona.md): slots, portas, override e serviços compartilhados em detalhe.
+* [Instalação](instalacao.md): o executável pronto e os pacotes por distribuição.
+* [Exemplos](exemplos.md): perfis prontos para copiar.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/instalacao.md
+---
+
+# Instalação
+
+## Instalar
+
+### Executável pronto (recomendado)
+
+Não precisa de Node: o pacote traz o próprio.
+
+```sh
+curl -fsSL https://github.com/Gustavo210/automacli-releases/releases/latest/download/install.sh | bash
+```
+
+Instala em `~/.local/share/automacli` e cria `~/.local/bin/automacli`, mais os links dos binários dos
+[agentes](agentes.md#instalar) (`automacli-agent`, `automacli-tui`, o monitor `automacli-monitord` e, só no x64, `automacli-gtk`). Versões específicas, repositório privado e instalação manual estão em [Releases e CI/CD](releases.md).
+
+### Pela sua distribuição
+
+Cada release também alimenta um repositório **apt** e um **rpm**, assinados, servidos ao lado desta documentação. Você
+adiciona a fonte uma vez, instala pelo gerenciador, e o `apt upgrade`, o `dnf upgrade` ou o `zypper update` de sempre
+trazem as versões novas. O comando fica em `/usr/bin/automacli`, com `git` como dependência e Docker como recomendação.
+Os binários dos [agentes](agentes.md#instalar) (`automacli-agent`, `automacli-tui`, `automacli-monitord` e, só no x64, `automacli-gtk`) ficam em
+`/usr/bin` também; o GTK4, necessário só para o `automacli-gtk`, é recomendado (`optdepends` no AUR).
+Arquiteturas: `amd64`/`x86_64` e `arm64`/`aarch64`.
+
+::: code-group
+
+```sh [Debian / Ubuntu]
+sudo curl -fsSLo /usr/share/keyrings/automacli.gpg https://gustavo210.github.io/automacli-releases/apt/automacli.gpg
+sudo curl -fsSLo /etc/apt/sources.list.d/automacli.sources https://gustavo210.github.io/automacli-releases/apt/automacli.sources
+sudo apt update && sudo apt install automacli
+```
+
+```sh [Fedora / RHEL]
+sudo curl -fsSLo /etc/yum.repos.d/automacli.repo https://gustavo210.github.io/automacli-releases/rpm/automacli.repo
+sudo dnf install automacli
+```
+
+```sh [openSUSE]
+sudo zypper addrepo -f https://gustavo210.github.io/automacli-releases/rpm/automacli.repo
+sudo zypper --gpg-auto-import-keys install automacli
+```
+
+```sh [Arch / Manjaro]
+# Pacote automacli-bin no AUR, com o seu helper preferido
+yay -S automacli-bin        # ou: paru -S automacli-bin
+```
+
+```sh [Outra distribuição]
+# Qualquer Linux x64 ou arm64: o instalador do executável, sem root
+curl -fsSL https://github.com/Gustavo210/automacli-releases/releases/latest/download/install.sh | bash
+```
+
+:::
+
+Os índices dos repositórios e os RPMs são assinados pela chave `automacli packages`, impressão digital
+`1C27 7A0D 3569 3660 D604 431F B108 4A86 A1CD 6EA3`, publicada em
+[`apt/automacli.asc`](https://gustavo210.github.io/automacli-releases/apt/automacli.asc) e
+[`rpm/RPM-GPG-KEY-automacli`](https://gustavo210.github.io/automacli-releases/rpm/RPM-GPG-KEY-automacli).
+Os repositórios guardam as três últimas versões; as anteriores continuam na página de
+[Releases](https://github.com/Gustavo210/automacli-releases/releases), onde cada pacote também pode ser baixado
+avulso (`automacli_amd64.deb`, `automacli.x86_64.rpm`, `PKGBUILD`), com o `SHA256SUMS`.
+
+Para remover: `sudo apt remove automacli`, `sudo dnf remove automacli`, `sudo zypper remove automacli` ou
+`sudo pacman -R automacli-bin`.
+
+### Instalação manual
+
+Sem o instalador: baixe o tarball da sua arquitetura (`x64` ou `arm64`) no [release](https://github.com/Gustavo210/automacli-releases/releases/latest), extraia e aponte um link para o executável. O tarball traz o Node embutido.
+
+```sh
+curl -fsSLO https://github.com/Gustavo210/automacli-releases/releases/latest/download/automacli-linux-x64.tar.gz
+mkdir -p ~/.local/share/automacli ~/.local/bin
+tar -xzf automacli-linux-x64.tar.gz -C ~/.local/share/automacli --strip-components=1
+ln -sf ~/.local/share/automacli/bin/automacli ~/.local/bin/automacli
+```
+
+Para os binários dos agentes, ligue também `automacli-agent`, `automacli-tui`, `automacli-monitord` e `automacli-gtk` (se existir no tarball):
+
+```sh
+for b in automacli-agent automacli-tui automacli-monitord automacli-gtk; do [ -e ~/.local/share/automacli/bin/$b ] && ln -sf ~/.local/share/automacli/bin/$b ~/.local/bin/$b; done
+```
+
+Confirme com `automacli --version`.
+
+## Atualizar
+
+```sh
+automacli update            # correções e novidades compatíveis
+automacli update --check    # só diz se há versão nova
+automacli update --major    # aceita um salto de versão maior
+```
+
+Instalado pelo executável, o `update` baixa a versão nova, confere o checksum e troca o diretório de uma vez.
+Instalado por pacote, ele mostra o comando do seu gerenciador, que é quem atualiza (`apt`, `dnf`, `zypper`, `yay`).
+Qualquer comando no terminal avisa, uma vez por dia, quando há versão nova. Detalhes em
+[Comandos › update](comandos.md#automacli-update).
+
+## Configuração global
+
+Na primeira execução o automacli cria `~/.config/automacli/config.json` (ou `$XDG_CONFIG_HOME/automacli/config.json`). Esse arquivo guarda o que vale para a **sua máquina**, independentemente do repositório.
+
+```json
+{
+  "githubToken": "ghp_xxx",
+  "clonePath": "/home/voce/tasks"
+}
+```
+
+| Campo | Padrão | Para que serve |
+|---|---|---|
+| `cloneStrategy` | `auto` | Como as tasks nascem do repo base: `auto`, `snapshot`, `reflink`, `git-reference` ou `git`. Veja [Requisitos](requisitos.md#como-as-tasks-sao-criadas). |
+| `notifications` | `true` | Aviso de desktop do monitor quando um serviço morre por falta de memória. |
+| `terminal` | `alacritty` | Terminal que o [painel web](monitor.md#painel-web) abre na máquina (`alacritty`, `foot`, `kitty`, `konsole`, `gnome-terminal` ou outro que aceite `-e <comando>`). |
+| `githubToken` | — | Token usado para consultar o repositório e os pull requests. Necessário para repositórios privados e para não bater no limite de requisições sem autenticação. |
+| `clonePath` | `~/tasks` | Diretório onde as tasks são criadas. |
+| `packageFilter` | — | Regex padrão do `automacli outdated` (ex.: `^@minha-org`). |
+| `scanDirectories` | — | Diretórios esperados pelo `automacli outdated`. |
+| `setup.repos` | `[]` | Repositórios locais percorridos por `automacli setup all`. |
+| `setup.branchOverrides` | `{}` | Trecho do caminho → branch principal, quando ela não é a de `origin/HEAD`. |
+| `verdaccioStoragePath` | `~/.local/share/verdaccio/storage` | Armazenamento limpo por `automacli cleanup --verdaccio*`. |
+
+O token precisa de leitura no repositório (escopo `repo` em tokens clássicos). Ele fica em texto puro nesse arquivo: mantenha-o fora de repositórios e backups compartilhados.
+
+## Estrutura do diretório de configuração
+
+```text
+~/.config/automacli/
+├── config.json                    # configuração global (acima)
+├── repos/
+│   └── <owner>-<repo>.yml         # perfil de cada repositório
+└── templates/
+    └── <owner>-<repo>/            # arquivos injetados em cada task desse repo
+        ├── .env.template
+        └── scripts/algo.sh.template
+```
+
+* **Perfis** descrevem como isolar um repositório. Veja [Perfil do repositório](perfil.md).
+* **Templates** são arquivos copiados para dentro de cada task logo após o clone, no mesmo caminho relativo, com o sufixo `.template` removido. Servem para o que não é versionado: `.env` com seus segredos, scripts pessoais. Arquivos `.sh` ficam executáveis.
+
+### Placeholders nos templates
+
+Um template pode conter `{{placeholders}}`, trocados ao copiar para a task:
+
+| Placeholder | Valor | Exemplo no slot 4 |
+|---|---|---|
+| `{{slot}}` | Número do slot | `4` |
+| `{{slotSuffix}}` | `-slot<N>`; vazio no slot 0 (repo base) | `-slot4` |
+| `{{queueSuffix}}` | Sufixo das filas SQS ([`queues.suffix`](perfil.md#queues)); vazio no slot 0 ou sem ElasticMQ compartilhado | `-slot4` |
+| `{{composeProject}}` | Projeto compose da task | `minha-api-slot4` |
+| `{{branch}}`, `{{owner}}`, `{{repo}}` | Branch e repositório | `feat/x`, `minha-org`, `minha-api` |
+
+É assim que um ElasticMQ compartilhado recebe filas por task: `SQS_SUFFIX={{queueSuffix}}` no `.env.template` e, num
+arquivo que liste URLs de fila, `…/gerar-pagamento{{queueSuffix}}.fifo`. Arquivos binários são copiados sem
+alteração, e um `{{nome}}` desconhecido fica como está.
+
+## Primeiro uso
+
+```sh
+automacli doctor             # o que esta máquina oferece e o que o automacli vai usar
+cd ~/projetos/minha-api      # um checkout qualquer do repositório
+automacli init               # configura a máquina (1ª vez) e grava o perfil do repositório
+automacli profile            # mostra o perfil em vigor e as portas por slot
+```
+
+Enquanto não houver token gravado (normalmente na primeira execução), o `init` pergunta o diretório das tasks, o token do GitHub, a estratégia de clone e, se a máquina tem `notify-send`, se quer notificações, e grava tudo no `config.json`; `automacli init --global` repete só essa parte. Em seguida ele lê os arquivos compose da raiz, sugere quais serviços são compartilhados (bancos, caches, filas) e grava `~/.config/automacli/repos/<owner>-<repo>.yml`. Com `--local` ele grava `.automacli.yml` na raiz do repositório, para o time versionar um perfil comum.
+
+Depois disso:
+
+```sh
+automacli clone minha-feature -f minha-org/minha-api
+```
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/requisitos.md
+---
+
+# Requisitos e ambiente
+
+O automacli precisa de pouco para funcionar e aproveita o que a máquina oferece a mais. Nada além de git e Docker é obrigatório; cada recurso opcional melhora algo e, quando falta, o automacli usa a alternativa sozinho.
+
+Para ver o que a sua máquina tem e o que o automacli vai fazer com isso:
+
+```sh
+automacli doctor
+automacli doctor --repo minha-org/minha-api     # avalia a estratégia de clone com o repo base
+```
+
+## Obrigatório
+
+| | Para quê |
+|---|---|
+| **git** | Clonar e acompanhar as branches. |
+| **Docker com Compose v2.24 ou superior** | Subir as stacks. O override gerado usa a tag `!override`, que o Compose só aceita a partir da 2.24. |
+
+O executável dos releases traz o próprio Node.js; para rodar do código-fonte é preciso Node 22 ou superior.
+
+## Opcional
+
+| Recurso | O que melhora | Sem ele |
+|---|---|---|
+| **btrfs** no diretório das tasks | Clones por snapshot (instantâneos) ou reflink; uso real de disco no monitor | Clones por `git clone --reference`; o monitor mostra só o tamanho aparente |
+| **XFS ou APFS** (macOS) | Clones por reflink | Idem |
+| **btrfs-progs** (`btrfs`) | Snapshot e medição de disco | Reflink continua funcionando |
+| Montagem com `user_subvol_rm_allowed` | Apagar uma task por snapshot devolve o disco na hora | A task é movida para `.lixeira/` (instantâneo) e apagada em segundo plano; o disco volta em alguns minutos |
+| **systemd** | Isolamento de CPU e memória por slot; monitor como serviço | Sem isolamento; monitor iniciado à mão |
+| **journalctl** | `automacli oom` identifica mortes pelo systemd-oomd e pelo kernel, com o motivo | `automacli oom` usa só o que o Docker registra |
+| **notify-send** | Aviso de desktop quando um serviço morre por falta de memória | Aviso só no log do monitor |
+| **wl-copy, xclip, xsel, pbcopy** | O `clone` copia o `cd` da task | O `clone` imprime o `cd` |
+
+## Como as tasks são criadas
+
+O `clone` cria a task a partir do **repo base** (uma task mantida na branch principal) com a melhor estratégia disponível, caindo para a seguinte se uma falhar:
+
+| Estratégia | Exige | Tempo em um repo de 9 GB e 875 mil arquivos | Traz `node_modules` instalado |
+|---|---|---|---|
+| **snapshot** | btrfs, btrfs-progs e repo base convertido em subvolume | < 1 s | sim |
+| **reflink** | btrfs, XFS ou APFS | ~40 s | sim |
+| **git clone --reference** | nada | segundos (reaproveita os objetos git do base, sem rede para o histórico) | **não**: instale depois (ou use um template para isso) |
+| **git clone** | nada | depende da rede | não |
+
+A estratégia é escolhida pelo `cloneStrategy` do `config.json` (`auto` por padrão; o `automacli init` pergunta) e pode ser escolhida por clone com `automacli clone … --strategy reflink`; se ela não estiver disponível ou falhar, o automacli cai para a próxima.
+
+Para habilitar o snapshot, converta o repo base uma vez por repositório:
+
+```sh
+automacli base convert minha-org/minha-api
+```
+
+A conversão copia a árvore por reflink para um subvolume novo e troca os dois: não gasta disco, mantém o compartilhamento com as tasks já existentes e leva cerca de um minuto. Não rode com um clone em andamento.
+
+### Snapshots e backups
+
+Um snapshot do `/home` (Timeshift, snapper, `btrfs send`) **não inclui** subvolumes aninhados. Com o repo base convertido e as tasks criadas por snapshot, elas ficam fora desses backups. Para a maioria das pessoas isso é o desejado, já que tasks são descartáveis, mas vale saber.
+
+Ferramentas que param na fronteira do sistema de arquivos (`du -x`, `find -xdev`, `rsync -x`) tratam cada subvolume como outro disco e não entram nele.
+
+## Sistemas operacionais
+
+| | Situação |
+|---|---|
+| **Linux** (qualquer distribuição) | Suportado. Executável, `.deb`, `.rpm` e `PKGBUILD` nos releases. |
+| **macOS** | O código roda (reflink pelo APFS, sem systemd); ainda não há executável nos releases. |
+| **Windows** | Não suportado. |
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/como-funciona.md
+---
+
+# Como funciona
+
+## O problema
+
+Uma stack de desenvolvimento publica portas fixas no host (`3000`, `5432`, `8080`). Duas cópias do mesmo repositório não sobem ao mesmo tempo: a segunda falha com "port is already allocated". Trocar de branch na mesma cópia obriga a parar tudo, reinstalar dependências e regenerar arquivos.
+
+O automacli resolve isso dando a cada branch um diretório e um conjunto de portas próprios.
+
+## Conceitos
+
+| Termo | O que é |
+|---|---|
+| **Task** | Uma cópia do repositório em uma branch, em `<clonePath>/task-<branch>-<owner>-<repo>`. |
+| **Repo base** | Uma task mantida atualizada na branch principal, com dependências instaladas. As outras tasks são copiadas dela. |
+| **Slot** | Um número inteiro por task (1, 2, 3...). Define o deslocamento das portas e o nome do projeto compose. Fica no arquivo `.slot` da task. |
+| **Perfil** | YAML que descreve o repositório: arquivos compose, serviços compartilhados, arquivos a reescrever. |
+| **Serviço compartilhado** | Serviço com uma única instância para todas as tasks (banco, cache). Mantém a porta original. |
+| **Override** | Arquivo compose gerado (`docker-compose.override.yml`) que aplica as portas do slot por cima do compose do repositório. |
+
+## O que acontece em `automacli clone`
+
+```mermaid
+flowchart TD
+    A[automacli clone feat -f org/repo] --> B{Existe repo base<br/>ou aceita criar um?}
+    B -->|sim| C[Atualiza o repo base se preciso e copia:<br/>snapshot btrfs, senão cp --reflink,<br/>senão git clone --reference]
+    B -->|não| D[git clone completo]
+    C --> E[Troca para a branch]
+    D --> E
+    E --> F[Injeta os templates do usuário]
+    F --> G[Carrega o perfil do repositório]
+    G --> H[Reserva o próximo slot livre]
+    H --> I[Gera o override com as portas do slot]
+    I --> I2[Sobe os compartilhados se parados<br/>e cria os volumes externos]
+    I2 --> J[Reescreve portas nos arquivos declarados]
+    J --> K[Grava COMPOSE_PROJECT_NAME, ajusta<br/>Makefile e scripts e grava .slot]
+```
+
+### 1. Cópia
+
+Se já existe uma task do mesmo repositório, o automacli a copia. Com o repo base convertido em subvolume btrfs (`automacli base convert`), a cópia é um snapshot, instantâneo. Senão, é `cp --reflink=always` (`cp -c` no macOS): em Btrfs, XFS e APFS a cópia não ocupa espaço extra até os arquivos divergirem, mas percorre cada arquivo e leva cerca de um minuto em repos grandes. Nos dois casos `node_modules`/`vendor` vêm junto. Sem reflink, ele faz `git clone --reference` apontando para o repo base (histórico sem rede, mas as dependências precisam ser instaladas); sem repo base, `git clone` completo.
+
+A origem preferida é uma task com `-base` no nome (o **repo base**). Se não houver nenhuma task do repositório, o automacli oferece criar `task-base-<owner>-<repo>`. Antes de copiar, ele verifica se o repo base está atrás da branch principal ou sem os artefatos declarados em [`baseRepo`](perfil.md#baserepo) e pergunta se deve atualizar.
+
+### 2. Slot
+
+O slot é o menor inteiro livre, olhando os arquivos `.slot` de todas as tasks em `clonePath`. O slot `0` é especial: mantém as portas e o nome de projeto originais.
+
+### 3. Portas
+
+Para cada porta publicada pela stack:
+
+```text
+porta no slot N = porta original + N × offset        (offset padrão: 100)
+```
+
+| Serviço | Original | Slot 1 | Slot 2 |
+|---|---|---|---|
+| `web` | 3000 | 3100 | 3200 |
+| `api` | 4000 | 4100 | 4200 |
+| `db` (compartilhado) | 5432 | 5432 | 5432 |
+
+Com offset `100`, duas portas originais a uma distância múltipla de 100 colidem em slots diferentes: `8008` e `8808`
+batem nos slots N e N+8, `7001` e `8001` nos slots N e N+10. Por isso o `clone` não pega simplesmente o próximo número
+livre: ele pula qualquer slot cujas portas cairiam em cima das do slot 0 (repo base e stacks temporárias de scripts) ou
+de um slot já alocado. Com `--slot` explícito ele só avisa.
+
+As portas originais vêm de `docker compose config` (que resolve variáveis, `extends` e `include`), com leitura direta dos YAML como alternativa quando o Docker não está disponível. Você pode declarar ou corrigir portas em [`ports`](perfil.md#ports).
+
+### 4. Override
+
+O automacli nunca edita os arquivos compose do repositório. Ele gera um arquivo ao lado:
+
+```yaml
+# Auto-generated by automacli clone (slot 2)
+services:
+  api:
+    ports: !override
+      - '4200:80'
+  db:
+    profiles:
+      - disabled
+  web:
+    ports: !override
+      - '3200:80'
+
+volumes:
+  pgdata:
+    external: true
+    name: minha-api_pgdata
+```
+
+`!override` faz o Compose **substituir** a lista de portas em vez de somar (exige Docker Compose 2.24 ou mais novo; `automacli doctor` confere). O serviço compartilhado `db` sai da stack da task com `profiles: [disabled]`. O Compose carrega `docker-compose.override.yml` sozinho quando você não passa `-f`; se o seu projeto usa `-f` explícito (Makefile, scripts), liste esses arquivos em [`compose.wireInto`](perfil.md#compose) e o automacli acrescenta o override aos comandos.
+
+### 5. Serviços compartilhados
+
+Serviços listados em `shared.services` rodam uma vez só, **a partir do repo base**, no projeto compose do slot 0 (`<projectName>`). Eles não pertencem a nenhuma task: parar, remover ou recriar uma branch nunca derruba o banco das outras.
+
+* Nas tasks, esses serviços entram no override como `profiles: [disabled]`, e cada stack só sobe o que é dela.
+* Um serviço da task que tenha `depends_on` para um compartilhado perde essa dependência no override (`depends_on: !override` com o que sobrar), senão o Compose recusa o projeto por depender de um serviço desligado.
+* Eles mantêm a porta original, e as tasks os acessam pela porta original no host (por exemplo, por uma variável como `HOST_IP` no `.env` do repositório).
+* Os volumes de `shared.volumes` são os do projeto do slot 0 (`<projectName>_<volume>`): mesmos dados para todas as tasks.
+* O `clone` e o `automacli override` sobem a stack compartilhada quando nenhum desses serviços está no ar; se algum ainda roda dentro de uma task, eles não mexem (migre com `automacli shared up`). Sem repo base, só avisam. `automacli shared status|up|down` mostra, inicia (migrando o que estiver rodando dentro de uma task) e para.
+* Um `docker-compose.shared.yml` gerado no repo base dá `restart: unless-stopped` a esses serviços, então o Docker os traz de volta depois de reiniciar a máquina. Com `shared.autostart` (padrão) o [monitor](monitor.md#servicos-compartilhados-sempre-no-ar) cobre o resto: sobe a stack no boot mesmo que ela tenha sido parada, levanta o que cair e recria as filas por slot, que somem quando o ElasticMQ reinicia. `automacli shared down` segura até o próximo boot ou `shared up`.
+
+O comportamento antigo, em que a primeira task a subir hospedava os compartilhados, continua disponível com `shared.host: first-task` no perfil.
+
+Um serviço de **filas** (ElasticMQ) pode ser compartilhado do mesmo jeito, com um detalhe a mais: as tasks não podem
+disputar as mesmas filas. Com `queues.service` em `shared.services`, o `clone` e o `automacli override` criam no
+ElasticMQ as filas do `queues.conf` com um sufixo por slot (`gerar-pagamento-slot4.fifo`), a remoção da task as
+apaga, e o placeholder `{{queueSuffix}}` dos templates diz às aplicações qual sufixo usar. O passo a passo está em
+[Exemplos: um ElasticMQ para todas as tasks](exemplos.md#um-elasticmq-para-todas-as-tasks-filas-por-slot).
+
+### 6. Reescrita de portas em arquivos
+
+O override só muda o lado Docker. URLs e portas escritas em `.env`, `package.json` ou arquivos gerados continuariam apontando para o slot 0. As regras de [`rewrite`](perfil.md#rewrite) dizem quais arquivos atualizar e como. Só as portas de serviços **não** compartilhados são trocadas.
+
+### 7. Nome do projeto compose
+
+Cada slot é um projeto compose separado: `<projectName>-slot<N>`. O automacli grava `COMPOSE_PROJECT_NAME=<projeto>` no `.env` da task (a não ser que o perfil tenha `compose.projectNameEnv: false`), e o Compose passa a usar esse nome sem precisar de `-p`.
+
+## Arquivos gerados em uma task
+
+| Arquivo | Conteúdo |
+|---|---|
+| `.slot` | Slot, branch, projeto compose, owner/repo. |
+| `docker-compose.override.yml` | Portas, serviços desabilitados, volumes compartilhados. |
+| `docker-compose.limits.yml` | Ao lado de cada compose de teste, só com [isolamento](isolamento.md) ligado. |
+| `.env` | Recebe `COMPOSE_PROJECT_NAME`; criado se não existir, e só nesse caso entra no exclude. |
+| `docker-compose.shared.yml` | No repo base, não na task: `restart: unless-stopped` dos serviços compartilhados. |
+
+Todos entram em `.git/info/exclude` da task, junto com os padrões de `gitExclude` do perfil. Nada disso aparece no `git status` nem altera o `.gitignore` do repositório.
+
+## Onde o perfil é procurado
+
+1. `~/.config/automacli/repos/<owner>-<repo>.yml` (do usuário)
+2. `.automacli.yml` (ou `.automacli.yaml`) na raiz do repositório (versionado)
+3. Nenhum arquivo: padrões e descoberta automática
+
+O primeiro encontrado é usado por inteiro; os arquivos não são mesclados. O perfil do usuário vence para que cada pessoa possa ajustar o seu sem alterar o repositório.
+
+O repositório de um diretório é identificado, nesta ordem, pelo `.slot`, pelo remoto `origin` e pelo nome `task-<branch>-<owner>-<repo>`.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/perfil.md
+---
+
+# Perfil do repositório
+
+O perfil é um arquivo YAML que descreve **um** repositório para o automacli. Todos os campos são opcionais: um perfil vazio já funciona para um projeto com um único `compose.yaml` e nenhum serviço compartilhado.
+
+| Onde fica | Quando usar |
+|---|---|
+| `~/.config/automacli/repos/<owner>-<repo>.yml` | Ajustes seus, que não vão para o repositório. Criado por `automacli init`. |
+| `.automacli.yml` (ou `.automacli.yaml`) na raiz do repositório | Perfil comum ao time, versionado. Criado por `automacli init --local`. |
+
+Se os dois existirem, vale o do usuário. Confira sempre com `automacli profile`, que mostra o arquivo em uso, os valores resolvidos e a tabela de portas.
+
+## Exemplo completo
+
+```yaml
+version: 1
+defaultBranch: main
+
+compose:
+  projectName: minha-api
+  files: [docker-compose.yml]
+  wireInto: [Makefile]
+
+slots:
+  offset: 100
+
+ports:
+  discover: true
+  extra: [5173]
+
+shared:
+  services: [db, redis]
+  volumes: [pgdata]
+
+rewrite:
+  - mode: env
+    files: ['.env', 'apps/*/.env']
+  - mode: cli-flags
+    files: ['apps/*/package.json']
+
+urls:
+  services:
+    api: {port: 4000}
+    web: {port: 3000}
+```
+
+## Referência
+
+### `version`
+
+Versão do formato. Hoje só existe `1`.
+
+### `defaultBranch`
+
+Branch principal do repositório. Usada para criar branches novas e para medir o quanto o repo base está desatualizado. **Padrão:** a branch de `origin/HEAD`; se não houver, `main`.
+
+### `compose`
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `projectName` | nome do repositório | Nome do projeto compose do slot 0. Os demais slots usam `<projectName>-slot<N>`. Deve ser o nome com que a sua stack principal roda hoje, se você quer reaproveitar os volumes dela. |
+| `files` | primeiro existente entre `compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml` | Arquivos compose da stack de desenvolvimento, na ordem em que são passados com `-f`. |
+| `overrideFile` | `docker-compose.override.yml` | Nome do arquivo gerado. |
+| `projectNameEnv` | `true` | Grava `COMPOSE_PROJECT_NAME` no `.env` da task. Desligue se os seus comandos já passam `-p`. |
+| `wireInto` | `[]` | Arquivos (Makefile, scripts) com comandos `docker compose`. Neles o automacli troca `projectName` pelo projeto do slot e acrescenta `-f <overrideFile>` depois do último arquivo de `files`. |
+| `testFile` | — | Nome dos arquivos compose de teste espalhados pelo repo (ex.: `docker-compose.test.yml`). Usado só pelo [isolamento](isolamento.md). |
+| `testBaseFiles` | `[]` | Arquivos compose sempre passados junto com cada `testFile`. |
+
+`wireInto` é necessário quando os comandos usam `-f` explícito, porque nesse caso o Compose não carrega o override sozinho. Exemplo, antes e depois no slot 2:
+
+```make
+# antes
+up:
+	docker compose -p minha-api -f docker-compose.yml up -d
+
+# depois
+up:
+	docker compose -p minha-api-slot2 -f docker-compose.yml -f docker-compose.override.yml up -d
+```
+
+### `slots`
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `offset` | `100` | Distância entre as portas de slots consecutivos. Com `100`, cada slot ocupa a "centena" seguinte. |
+
+Escolha um offset maior que a maior distância entre duas portas que não devem colidir. Se a stack publica `8000` e `8100`, com offset `100` o slot 1 colidiria com a porta `8100` do slot 0. O automacli pula sozinho os slots que colidem (e avisa se você forçar `--slot`), mas os números de slot crescem; um offset de `1000` evita o salto.
+
+### `ports`
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `discover` | `true` | Lê as portas publicadas dos arquivos em `compose.files`. |
+| `services` | `{}` | Portas declaradas à mão, por serviço, na sintaxe curta do compose: `host:container` ou `host:container/proto`. **Substituem** as descobertas para o mesmo serviço. |
+| `extra` | `[]` | Portas que não estão no compose mas aparecem nos arquivos reescritos, como dev servers rodando no host (`vite` na 5173). |
+
+```yaml
+ports:
+  discover: false          # ignora o compose e usa só a lista abaixo
+  services:
+    web: ['3000:3000']
+    dns: ['53:53/udp', '53:53/tcp']
+  extra: [5173, 9229]
+```
+
+A descoberta usa `docker compose config`, que resolve variáveis, `extends` e `include` e expande faixas (`8000-8010:8000-8010` vira uma porta por valor). Sem Docker, os YAML são lidos diretamente, e aí faixas são ignoradas. Portas sem host fixo (`"3000"` sozinho, que o Docker mapeia para uma porta aleatória) são ignoradas nos dois casos.
+
+### `shared`
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `autostart` | `true` | O [monitor](monitor.md#servicos-compartilhados-sempre-no-ar) mantém a stack compartilhada no ar: sobe no boot da máquina, levanta o que cair e recria as filas por slot quando o ElasticMQ reinicia. `automacli shared down` segura até o próximo boot ou `shared up`. Só vale com `host: base`. |
+| `host` | `base` | Onde os compartilhados rodam: `base` (a partir do repo base, independentes das tasks) ou `first-task` (na primeira task que subir; comportamento antigo). |
+| `services` | `[]` | Serviços com uma instância para todos os slots. Mantêm a porta original. Com `host: base`, ficam fora da stack de cada task; com `first-task`, só quando já rodam em outro slot. |
+| `volumes` | `[]` | Volumes nomeados que todos os slots reutilizam. No override viram `external`, com o nome `<projectName>_<volume>`. |
+
+Compartilhe o que é caro de duplicar e seguro de dividir: banco de dados, cache, busca, armazenamento de objetos. **Não** compartilhe o que carrega código da branch (APIs, workers, front-ends).
+
+Todas as tasks enxergam os mesmos dados. Uma migração aplicada em uma branch afeta as outras.
+
+### `services`
+
+Ajustes por serviço escritos no override.
+
+| Campo | Descrição |
+|---|---|
+| `user` | Diretiva `user:` do serviço. Com `${UID}:${GID}`, o automacli acrescenta `UID` e `GID` a cada arquivo de uma regra `rewrite` de modo `env` que ainda não os tenha (inclua o `.env` numa regra `env`). |
+| `tmpfs` | Lista de montagens tmpfs. |
+| `portHost` | Prefixo de host nos binds de porta. `${HOST_IP}` gera `'${HOST_IP}:53:53/udp'`. |
+| `environment` | Variáveis de ambiente acrescentadas ao serviço no override. Nos valores, `{slot}` vira o número do slot, `{composeProject}` o projeto compose da task e `{queueSuffix}` o sufixo das filas de [`queues`](#queues) (vazio no slot 0 ou sem ElasticMQ compartilhado). Serve para passar algo às aplicações sem tocar no compose do repositório. |
+
+```yaml
+services:
+  api:
+    user: '${UID}:${GID}'       # arquivos criados no volume ficam com o seu usuário
+    tmpfs: ['/tmp/cache:mode=1777']
+    environment:
+      SQS_SUFFIX: '{queueSuffix}'   # -slot4 na task, vazio no repo base
+  dns:
+    portHost: '${HOST_IP}'      # só escuta no IP da máquina
+```
+
+Um serviço listado aqui precisa existir nos arquivos compose; o Compose rejeita um override para um serviço sem `image` ou `build`.
+
+### `rewrite`
+
+Lista de regras que atualizam portas em arquivos da task depois do clone. Cada regra tem `files` e `mode`.
+
+Em `files`, `*` casa qualquer trecho dentro de um segmento do caminho: `apps/*/.env`, `*.graphql`. Não existe `**`. Diretórios `node_modules`, `vendor` e `.git` são pulados.
+
+| `mode` | O que troca | Exemplo (slot 1) |
+|---|---|---|
+| `env` | `:PORTA` em URLs e `VAR_PORT=PORTA` | `API_URL=http://localhost:4000` → `:4100` |
+| `cli-flags` | `-p PORTA`, `--port PORTA`, `--listen PORTA` | `"dev": "vite --port 5173"` → `5273` |
+| `urls` | `:PORTA` seguido de `/`, `"` ou `)` | `url: "http://localhost:4000/graphql"` → `:4100` |
+
+Só entram as portas que mudam de slot para slot: as do compose que não são de serviços compartilhados, mais as de `ports.extra`. Linhas de comentário em arquivos `env` não são tocadas.
+
+No modo `env`, uma atribuição simples só é trocada quando o nome da variável é maiúsculo e termina em `PORT` com algum prefixo (`WEB_PORT=3000`, `API_PORT=3000`). `PORT=3000` sozinho, nomes minúsculos e `TIMEOUT=3000` ficam como estão.
+
+### `isolation`
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `enabled` | `false` | Coloca os containers de cada slot em um slice systemd `automacli-slot<N>.slice`. |
+| `pidsLimit` | `2048` | Limite de processos por container. |
+
+Veja [Isolamento de recursos](isolamento.md).
+
+### `baseRepo`
+
+Controla a manutenção do repo base.
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `artifacts` | `[]` | Arquivos gerados que precisam existir (ex.: schema compilado). Se faltarem, o `clone` oferece regenerar. |
+| `watch` | `[]` | Trechos de caminho. Se a branch principal mudou algum arquivo que os contém, o `clone` lista o arquivo e sugere regenerar. |
+| `regenerate` | `[]` | Comandos de shell executados na raiz do repo base para regenerar os artefatos. |
+| `preserve` | `[node_modules, vendor]` | Caminhos mantidos no `git clean` ao trocar de branch. |
+| `cacheDirs` | `[]` | Diretórios de cache apagados ao atualizar o repo base (e preservados na troca de branch). |
+| `warmup` | `[]` | Comandos de pré-aquecimento executados na raiz do repo base por último (cache de bundler, compilação incremental). Melhor esforço: uma falha fica no histórico, mas não invalida a atualização. |
+| `autoUpdate.enabled` | `false` | O monitor mantém o repo base atualizado sozinho. |
+| `autoUpdate.every` | `1h` | Intervalo entre verificações: `30m` (ou `30min`), `2h`, `1d`. |
+| `autoUpdate.regenerate` | `true` | Roda `regenerate` depois de atualizar. |
+| `autoUpdate.test` | `[]` | Comandos de teste executados na raiz do repo base depois de atualizar e regenerar. |
+| `autoUpdate.warmup` | `true` | Roda `warmup` depois de atualizar, regenerar e testar. |
+| `autoUpdate.notify` | `true` | Aviso de desktop quando o pull, o codegen ou um teste falha. |
+
+```yaml
+baseRepo:
+  artifacts: [packages/schema/dist/schema.graphql]
+  watch: [pnpm-lock.yaml, schema.graphql]
+  regenerate: ['pnpm install', 'pnpm codegen']
+  warmup: ['pnpm --filter web exec expo export --dev --no-minify -p web --output-dir /tmp/warm']
+  autoUpdate:
+    enabled: true
+    every: 2h
+    test: ['pnpm test']
+```
+
+Com `autoUpdate` ligado, o [monitor](monitor.md) verifica a cada `every` se a branch principal avançou. Se avançou, faz `git pull --ff-only`, apaga `cacheDirs`, roda `regenerate` e depois `test`, nessa ordem, parando no primeiro que falhar. Por último roda `warmup`, sem parar em falha.
+
+`warmup` existe porque caches de bundler (Metro, Vite, Turbopack...) são caros de construir a frio e, com `preserve` incluindo `node_modules`, uma task criada por snapshot ou reflink herda o que o repo base já tiver aquecido em `node_modules/.cache`. Assim o custo é pago uma vez, no repo base e em segundo plano, em vez de na primeira vez que cada task sobe. `automacli base warmup` roda só esses comandos, para aquecer na hora ou medir o ganho. Arquivos sobrescritos pelos [templates](instalacao.md#estrutura-do-diretorio-de-configuracao) não contam como alteração local: são restaurados antes do pull e reinjetados depois. Um repo base com outras alterações locais é pulado, e duas atualizações pelo monitor ou por `automacli base update` não se sobrepõem (lock em `.automacli-update.lock`). O resultado fica em `automacli base status` e em `GET /api/base`.
+
+### `commands`
+
+| Campo | Descrição |
+|---|---|
+| `start` | – | Comando de shell que sobe a stack da task (ação "iniciar" do app e da API). Omitido: `docker compose -p <projeto> -f <arquivos do compose> -f <override> up -d`. |
+| `stop` | Comando de shell para parar a stack de uma task **sem** slot (clonada com `--no-slot`). Padrão: `docker compose down --remove-orphans`. |
+
+Tasks com slot são paradas por `docker compose -p <projeto> down --remove-orphans`.
+
+### `gitExclude`
+
+Padrões adicionais para `.git/info/exclude` de cada task com slot (regravados por `automacli override`). Use para arquivos que os seus templates injetam e que não devem aparecer no `git status`.
+
+### `urls`
+
+URLs exibidas pelo [monitor](monitor.md).
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `services` | — | Mapa `nome: {port, template}`. `port` é a porta do slot 0: o monitor soma `slot × slots.offset`, salvo para portas de serviços em `shared.services`. `template` aceita `{host}` e `{port}`; padrão `http://{host}:{port}`. |
+| `defaultHost` | `localhost` | Host usado nas URLs. |
+| `hostEnvVar` | — | Variável do `.env` da task que contém o host (ex.: `HOST_IP`), para quem acessa por IP de rede. |
+
+Sem `services`, o monitor gera uma URL por porta publicada de serviço não compartilhado (portas UDP ficam de fora).
+
+## `queues`
+
+Filas SQS da stack, servidas por um ElasticMQ. Serve para duas coisas: o monitor mostrar as filas de cada task
+(`/api/queues`, `get_queues`), e, quando o ElasticMQ é **compartilhado**, cada task ganhar as próprias filas.
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `service` | `elasticmq` | Serviço compose que expõe a API SQS. Se a stack não o publica, não há filas. |
+| `port` | `9324` | Porta original (slot 0) da API no host. |
+| `uiPort` | `9325` | Porta original da interface web do ElasticMQ, que o monitor devolve como `ui` em `/api/queues`; `null` se não houver. |
+| `accountPath` | `/000000000000` | Caminho da conta nas URLs das filas. |
+| `conf` | `apps/elasticmq/queues.conf` | Arquivo de filas do ElasticMQ (HOCON): cada bloco de `queues { }` é uma fila; `fifo = true` marca FIFO e ganha `.fifo` no nome. |
+| `suffix` | `-slot{slot}` | Sufixo dos nomes nos slots diferentes de 0; `{slot}` vira o número. |
+
+Com `service` em `shared.services`, há um ElasticMQ só, no repo base, e as filas de uma task são as do `conf` com
+o sufixo no nome: `marketplace-api-slot4`, `gerar-pagamento-slot4.fifo` (o sufixo entra antes de `.fifo`, como o
+Laravel faz com `SQS_SUFFIX`). O `clone` e o `automacli override` criam essas filas pela API; `branches --remove` e
+`remove_task` as apagam. Os apps precisam usar o mesmo sufixo: ponha `SQS_SUFFIX={{queueSuffix}}` no `.env` dos
+[templates](instalacao.md#placeholders-nos-templates), que vira `SQS_SUFFIX=-slot4` na task, `SQS_SUFFIX=` no repo
+base e também vazio enquanto o ElasticMQ não for compartilhado. Sem o serviço em `shared.services`, cada task tem o próprio ElasticMQ com as filas do `conf`, e nada muda.
+
+## Validação
+
+Um perfil inválido interrompe o comando com o campo apontado:
+
+```text
+~/.config/automacli/repos/minha-org-minha-api.yml: perfil inválido:
+  - slots.offset: Invalid input: expected number, received string
+```
+
+Chaves desconhecidas são ignoradas sem aviso, inclusive erros de digitação; confira com `automacli profile` se o valor entrou.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/exemplos.md
+---
+
+# Exemplos de perfil
+
+## API com banco, sem configuração
+
+Repositório com um `compose.yaml` na raiz:
+
+```yaml
+services:
+  api:
+    build: .
+    ports: ['4000:4000']
+  db:
+    image: postgres:16
+    ports: ['5432:5432']
+    volumes: [pgdata:/var/lib/postgresql/data]
+volumes:
+  pgdata:
+```
+
+Sem perfil nenhum, o automacli descobre as portas e dá a cada task a sua `api` **e o seu `db`**, em portas diferentes (`4100`/`5532`, `4200`/`5632`). Funciona, mas cada task tem um banco vazio.
+
+Para todas as tasks usarem o mesmo banco:
+
+```yaml
+# .automacli.yml
+compose:
+  projectName: minha-api
+shared:
+  services: [db]
+  volumes: [pgdata]
+rewrite:
+  - mode: env
+    files: ['.env']
+```
+
+É, na essência, o que `automacli init` gera para esse repositório: ele ainda acrescenta `version`, `compose.files` e `isolation`, e só inclui `rewrite` se o checkout tiver um `.env`.
+
+## Front-end com dev server no host
+
+O compose só tem a API; o Vite roda fora do Docker, na 5173, com a porta escrita no `package.json`.
+
+```yaml
+compose:
+  projectName: loja
+ports:
+  extra: [5173]              # não está no compose, mas precisa mudar por slot
+rewrite:
+  - mode: cli-flags
+    files: ['package.json']  # "dev": "vite --port 5173"
+  - mode: env
+    files: ['.env']          # VITE_API_URL=http://localhost:4000
+```
+
+## Monorepo com Makefile e vários arquivos compose
+
+```yaml
+version: 1
+
+compose:
+  projectName: plataforma
+  files:
+    - docker-compose.base.yml
+    - docker-compose.development.yml
+  projectNameEnv: false          # o Makefile já passa -p
+  wireInto: [Makefile]
+  testFile: docker-compose.test.yml
+  testBaseFiles: [docker-compose.base.yml]
+
+ports:
+  extra: [7000, 7001, 7002]      # dev servers dos front-ends
+
+shared:
+  services: [database, redis, opensearch, minio]
+  volumes: [database_data, opensearch_data, minio_data]
+
+services:
+  gateway:
+    user: '${UID}:${GID}'
+
+rewrite:
+  - mode: env
+    files: ['.env', 'apps/*/.env']
+  - mode: cli-flags
+    files: ['apps/*/package.json']
+  - mode: urls
+    files: ['apps/gateway/generated/supergraph.graphql']
+
+baseRepo:
+  artifacts: [apps/gateway/generated/supergraph.graphql]
+  watch: [composer.lock, pnpm-lock.yaml, supergraph.graphql]
+  regenerate: ['make codegen']
+  cacheDirs: [.artifact-cache]
+
+isolation:
+  enabled: true
+
+commands:
+  stop: make stop
+
+urls:
+  hostEnvVar: HOST_IP
+  defaultHost: localhost
+  services:
+    gateway: {port: 8004}
+    admin: {port: 7000}
+    loja: {port: 7001, template: 'http://loja.devtest:{port}'}
+```
+
+## Lista de portas mantida à mão
+
+Quando o compose usa recursos que a descoberta não cobre, ou você quer controle total:
+
+```yaml
+ports:
+  discover: false
+  services:
+    proxy: ['8080:8080', '8443:8443']
+    api: ['8008:80']
+    dns: ['53:53/udp', '53:53/tcp']
+shared:
+  services: [dns]
+services:
+  dns:
+    portHost: '${HOST_IP}'
+```
+
+## Regenerar o override ao subir a stack
+
+Para que os serviços compartilhados sejam avaliados sempre no momento da subida, chame `automacli override` antes do `up`:
+
+```make
+up:
+	@automacli override --quiet
+	docker compose up -d
+```
+
+## Um ElasticMQ para todas as tasks (filas por slot)
+
+Cada task com o próprio ElasticMQ custa memória à toa, e duas stacks com filas de mesmo nome só não se atrapalham
+porque são instâncias separadas. Dá para ter um ElasticMQ só, compartilhado como o banco, desde que cada task use
+as filas com um sufixo no nome. Três partes participam: o perfil, os templates e as aplicações.
+
+**1. Perfil:** ponha o serviço em `shared.services` e descreva as filas em [`queues`](perfil.md#queues). Os padrões
+servem para o ElasticMQ comum (API na 9324, interface na 9325, conta `000000000000`):
+
+```yaml
+ports:
+  services:
+    elasticmq: ['9325:9325', '9324:9324']
+shared:
+  services: [database, redis, elasticmq]
+queues:
+  service: elasticmq
+  conf: apps/elasticmq/queues.conf   # as filas do slot 0, no formato do ElasticMQ
+  suffix: '-slot{slot}'              # gerar-pagamento.fifo → gerar-pagamento-slot4.fifo
+```
+
+A partir daí o `clone` e o `automacli override` criam as filas do `conf` com o sufixo do slot pela API do ElasticMQ
+(idempotente), `branches --remove` e `remove_task` as apagam, e o monitor mostra as de cada task em `/api/queues`
+e `get_queues`. Suba o serviço uma vez com `automacli shared up`.
+
+**2. Templates:** as aplicações precisam saber o sufixo. O placeholder `{{queueSuffix}}` vira `-slot4` na task,
+vazio no repo base, e também vazio enquanto o ElasticMQ não estiver em `shared.services` (assim o mesmo template
+serve nos dois modos). No `.env.template`:
+
+```ini
+ELASTICMQ_ENDPOINT=http://${HOST_IP}:9324/000000000000/
+SQS_SUFFIX={{queueSuffix}}
+```
+
+Num arquivo que liste URLs completas de fila, o sufixo entra antes de `.fifo`:
+
+```php
+'GERAR_PAGAMENTO' => 'http://192.168.0.188:9324/000000000000/gerar-pagamento{{queueSuffix}}.fifo',
+```
+
+**3. Aplicações:** no Laravel, a conexão `sqs` aceita `suffix`, que ele põe antes de `.fifo`, exatamente como o
+automacli nomeia as filas:
+
+```php
+'sqs' => [
+    'driver' => 'sqs',
+    'prefix' => env('AWS_PREFIX'),
+    'queue' => env('SQS_QUEUE', 'default'),
+    'suffix' => env('SQS_SUFFIX'),
+],
+```
+
+e a variável precisa chegar ao container. Sem mexer no compose do repositório, o override faz isso por serviço,
+com o valor já resolvido para o slot:
+
+```yaml
+services:
+  api:
+    environment: {SQS_SUFFIX: '{queueSuffix}'}
+  api-queue-worker:
+    environment: {SQS_SUFFIX: '{queueSuffix}'}
+```
+
+(ou, se o repositório quiser conhecer a variável, `SQS_SUFFIX: ${SQS_SUFFIX-}` no compose de desenvolvimento, com o
+padrão vazio para produção).
+
+Tasks criadas antes da mudança continuam com o ElasticMQ próprio até o override delas ser regenerado. Para migrar
+uma: no `.env`, volte a porta do ElasticMQ para a original e defina `SQS_SUFFIX=-slot<N>`; depois
+`automacli override --dir <task>` e reinicie a stack.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/comandos.md
+---
+
+# Comandos
+
+Todo comando aceita `--help`.
+
+## Tasks
+
+### `automacli init [DIR]`
+
+Cria o perfil de um repositório a partir dos seus arquivos compose. Rode dentro de um checkout do repositório.
+
+| Flag | Descrição |
+|---|---|
+| `--local` | Grava `.automacli.yml` na raiz do repositório em vez de `~/.config/automacli/repos/`. |
+| `-y`, `--yes` | Aceita as sugestões sem perguntar. |
+| `--force` | Sobrescreve um perfil existente. |
+| `-g`, `--global` | Só a configuração da máquina, sem perfil de repositório. |
+
+Enquanto o `config.json` não tiver token do GitHub (ou com `--global`), o `init` abre um assistente para a configuração da máquina: diretório das tasks, token do GitHub, estratégia de clone (entre as que a máquina suporta) e notificações. Grava em `~/.config/automacli/config.json`.
+
+Para o repositório, o `init` pergunta quais arquivos compose formam a stack, quais serviços são compartilhados (pré-seleciona bancos, caches e filas pela imagem ou pelo nome do serviço) e, no Linux, se o isolamento por systemd deve ser ligado. Inclui `.env` em `rewrite` quando existe e `Makefile` em `compose.wireInto` quando ele existe e chama `docker compose`.
+
+### `automacli doctor`
+
+Mostra o que a máquina oferece (git, Docker e Compose; btrfs, reflink, systemd, journal, notificações, clipboard) e qual estratégia de clone será usada. Veja [Requisitos e ambiente](requisitos.md).
+
+| Flag | Descrição |
+|---|---|
+| `-r`, `--repo` | `owner/repo`: avalia a estratégia com o repo base desse repositório. |
+| `-j`, `--json` | Saída em JSON. |
+
+### `automacli base convert OWNER/REPO`
+
+Converte o repo base em subvolume btrfs, para que os próximos clones usem snapshot (instantâneo). Aceita também um caminho. Não gasta disco e mantém o compartilhamento com as tasks existentes; leva cerca de um minuto. `-y`, `--yes` pula a confirmação.
+
+### `automacli base update [OWNER/REPO]`
+
+Atualiza o repo base agora: `git pull --ff-only` da branch principal quando ela avançou, depois `baseRepo.regenerate` (se `autoUpdate.regenerate`), `baseRepo.autoUpdate.test` e, por último, `baseRepo.warmup` (se `autoUpdate.warmup`). `--force` regenera e testa mesmo sem commits novos. Sai com erro se um passo obrigatório falhar, mostrando as últimas linhas da saída; uma falha no pré-aquecimento só é registrada. Não mexe num repo base com alterações locais fora dos templates, nem num que outro processo esteja atualizando (`.automacli-update.lock` com menos de 2 h); nesses casos só avisa.
+
+### `automacli base warmup [OWNER/REPO]`
+
+Roda só os comandos de `baseRepo.warmup` no repo base, sem pull, regeneração nem testes. Serve para aquecer caches na hora (depois de ligar o perfil) e para medir quanto tempo o pré-aquecimento leva. Sai com erro se algum comando falhar.
+
+### `automacli base status`
+
+Últimas 5 atualizações (automáticas e manuais) de cada repo base: quando, quantos commits, quantos passos, duração e em qual comando falhou.
+
+### `automacli profile`
+
+Mostra o perfil em vigor: de qual arquivo veio, os valores resolvidos e a tabela de portas.
+
+| Flag | Descrição |
+|---|---|
+| `-d`, `--dir` | Diretório do repositório ou da task. Padrão: diretório atual. |
+| `-s`, `--slot` | Slot usado na tabela de portas. Padrão: o do `.slot`, senão 1. |
+
+```text
+$ automacli profile --slot 2
+Repositório: minha-org/minha-api
+Perfil:      /home/voce/.config/automacli/repos/minha-org-minha-api.yml
+Projeto:     minha-api-slot2 (slot 2)
+...
+SERVIÇO  ORIGINAL  SLOT 2
+api      4000      4200
+db       5432      5432  (compartilhado)
+```
+
+### `automacli clone BRANCH -f OWNER/REPO`
+
+Cria uma task para a branch. Se a branch não existe no remoto, é criada localmente a partir da branch principal ou,
+com `--from`, da branch informada.
+
+| Flag | Descrição |
+|---|---|
+| `-f`, `--filter` | Repositório no formato `owner/repo`. Obrigatório. |
+| `-d`, `--directory` | Diretório onde criar a task. Padrão: `clonePath` da configuração. |
+| `--from` | Branch de origem quando `BRANCH` ainda não existe no remoto. Padrão: a principal. Se ela também não está no remoto, os commits vêm da task local dela (`task-<from>-<owner>-<repo>`), para abrir uma subtarefa antes do push. Ignorada quando `BRANCH` já existe no remoto. |
+| `-s`, `--slot` | Força um número de slot. `0` mantém portas e projeto originais. |
+| `--no-slot` | Não isola: sem override, sem reescrita, sem `.slot`. |
+| `--strategy` | `auto`, `snapshot`, `reflink`, `git-reference` ou `git`. Padrão: `cloneStrategy` do config. Veja [como as tasks são criadas](requisitos.md#como-as-tasks-sao-criadas). |
+| `--no-reflink` | Atalho para `--strategy git`. |
+| `--base-update` | O que fazer com um repo base atrasado, sem perguntar: `regen` (pull e regenerar artefatos), `pull` (só o `git pull`) ou `skip` (usar como está). |
+| `--create-base` / `--no-create-base` | Criar ou não o repo base quando ele não existe, sem perguntar. Sem base, o clone é por `git`. |
+| `--replace` | Se a task já existe, apaga e recria sem perguntar. |
+| `-y`, `--yes` | Sem prompts, com as respostas padrão: `--base-update regen` e `--create-base`. Não apaga task existente; para isso, `--replace`. |
+| `--json` | Sem prompts; o progresso vai para o stderr e o stdout recebe só um JSON com o resultado. |
+
+#### Sem terminal: delegar o clone a uma IA ou a um script
+
+O clone tem três perguntas: repo base atrasado, repo base inexistente e task já existente. Cada uma tem uma flag que a
+responde. Sem terminal (stdin não é um TTY), ou com `--yes` ou `--json`, nada é perguntado: um repo base atrasado é
+usado como está (ou atualizado, com `--yes`), um repo base inexistente é criado, e uma task existente dá erro em vez de
+ser apagada, a menos que `--replace` esteja presente.
+
+```sh
+automacli clone minha-feature -f minha-org/minha-api --json --base-update regen
+```
+
+```json
+{
+  "ok": true,
+  "branch": "minha-feature",
+  "createdFrom": "main",
+  "owner": "minha-org",
+  "repo": "minha-api",
+  "directory": "/home/voce/tasks/task-minha-feature-minha-org-minha-api",
+  "strategy": "snapshot",
+  "slot": 3,
+  "composeProjectName": "minha-api-slot3",
+  "ports": {"api": [4300], "web": [3300]},
+  "sharedServices": ["db", "redis"],
+  "baseRepo": {"path": "/home/voce/tasks/task-base-minha-org-minha-api", "behindBefore": 12, "action": "regen", "update": "updated"}
+}
+```
+
+`baseRepo.update` é o status da atualização (`updated`, `up-to-date`, `failed`, `skipped-dirty`, `locked`) ou `null`
+quando não houve. `createdFrom` é a branch de onde a branch da task foi criada, ou `null` quando ela já existia no
+remoto. Em erro, o stdout recebe `{"ok": false, "error": "..."}` e o código de saída é 1.
+
+#### Subtarefas: uma task por pedaço de uma branch em andamento
+
+Com `--from`, a branch nova nasce de outra branch em vez da principal. É o que um agente de código usa para dividir um
+trabalho: a branch-mãe fica numa task, e cada subtarefa ganha a própria task, o próprio slot e a própria stack.
+
+```sh
+automacli clone feat/pagamentos -f minha-org/minha-api --json
+automacli clone feat/pagamentos-api -f minha-org/minha-api --from feat/pagamentos --json
+automacli clone feat/pagamentos-web -f minha-org/minha-api --from feat/pagamentos --json
+```
+
+A branch-mãe é lida do remoto; se ainda não foi enviada, os commits vêm da task local dela. Só os commits: alterações
+não commitadas na task-mãe não entram na subtarefa.
+
+A origem fica gravada no `.slot` da subtarefa (`parentBranch`), e o [painel web](monitor.md#painel-web) mostra as tasks em
+árvore. Tasks criadas antes disso, ou sem `--from`, têm a mãe deduzida do histórico git quando não há ambiguidade.
+
+Ao final, `cd <diretório da task>` vai para a área de transferência (`wl-copy`, `xclip`, `xsel`, `pbcopy` ou `clip.exe`, o que existir); sem nenhum deles, o comando é só impresso.
+
+O passo a passo está em [Como funciona](como-funciona.md).
+
+### `automacli override`
+
+Regenera o override da task atual com o estado de agora e, com ElasticMQ compartilhado, garante as filas do slot ([`queues`](perfil.md#queues)). Com `shared.host: base` (padrão), os serviços compartilhados ficam fora da stack e, se nenhum estiver no ar, o comando sobe a stack compartilhada a partir do repo base; com `shared.host: first-task`, eles só são desabilitados quando outra task já os roda. Rode antes de subir a stack.
+
+| Flag | Descrição |
+|---|---|
+| `-d`, `--dir` | Diretório da task. Padrão: diretório atual. |
+| `-q`, `--quiet` | Sem saída em caso de sucesso, para uso em Makefiles. |
+
+Em um diretório sem `.slot` não faz nada.
+
+### `automacli shared up|status|down`
+
+Serviços compartilhados (banco, cache, DNS, filas) rodando a partir do repo base. `status` mostra onde cada um está, se o autostart está ligado e quantas filas por slot faltam no ElasticMQ compartilhado; `up` sobe o que falta, move para o repo base o que estiver rodando dentro de uma task e recria as filas por slot de todas as tasks; `down` para todos (pede confirmação).
+
+| Flag | Descrição |
+|---|---|
+| `-r`, `--repo` | `owner/repo`. Padrão: o do diretório atual. |
+| `-a`, `--all` | Todos os repositórios com repo base em `clonePath`, de qualquer diretório. |
+| `-y`, `--yes` | Não pede confirmação no `down`. |
+
+Com o [monitor](monitor.md#servicos-compartilhados-sempre-no-ar) rodando e `shared.autostart` ligado (padrão), a stack sobe sozinha no boot e volta se cair; `down` grava um marcador no repo base para o monitor não subi-la de novo até o próximo boot ou `shared up`. Para forçar de qualquer lugar:
+
+```sh
+automacli shared up --all       # sobe tudo e recria as filas por slot
+automacli shared down --all -y  # para tudo até o próximo boot ou "shared up"
+```
+
+O `branches` recusa remover o repo base enquanto ele hospedar os compartilhados.
+
+### `automacli monitor pair [nome]`
+
+Pareia um telefone com o monitor: gera um token, grava em `monitor.devices` do `config.json` e mostra um QR code que o app do automacli abre. Repetir o nome troca o token.
+
+| Flag | Descrição |
+|---|---|
+| `--read-only` | O aparelho só lê; sem a flag ele pode parar e iniciar stacks e compartilhados. |
+| `--list` | Lista os aparelhos com escopo, último acesso, IP e conexões abertas (consulta o monitor em `127.0.0.1`). |
+| `--disable <nome>` / `--enable <nome>` | Desativa (o token para de valer e as conexões caem) ou reativa um aparelho. |
+| `--revoke <nome>` | Remove um aparelho; o token deixa de valer assim que o monitor relê o `config.json`. |
+| `--host` | IP ou nome da máquina a colocar no link. Padrão: o primeiro IPv4 da rede local. |
+| `-p`, `--port` | Porta do monitor (padrão 7777). |
+| `--no-qr` | Só imprime o link, sem o QR code. |
+
+Detalhes em [Monitor → Acesso do telefone](monitor.md#acesso-do-telefone).
+
+### `automacli branches`
+
+Lista as tasks com tamanho e data, em uma interface interativa que permite renomear e remover.
+
+| Flag | Descrição |
+|---|---|
+| `--no-tui` | Imprime uma tabela em vez da interface interativa. |
+| `-s`, `--sort` | `date` (padrão), `size` ou `name`. |
+| `-d`, `--remove` | Remove a task com esse nome de diretório, ou um trecho que case com um único diretório. |
+| `-r`, `--rename` com `-t`, `--to` | Renomeia uma task (mesma regra de nome ou trecho). Para a stack antes. |
+| `-y`, `--yes` | Não pede confirmação no `--remove`. É o que o painel e scripts usam. |
+
+Remover uma task para a stack dela antes (`docker compose -p <projeto> down`), apaga as filas do slot num ElasticMQ compartilhado ([`queues`](perfil.md#queues)), retoma a posse de arquivos criados por containers e apaga o diretório. Em btrfs com `user_subvol_rm_allowed`, um snapshot some na hora; senão, a task é movida para `<clonePath>/.lixeira/` (um rename, instantâneo) e apagada em segundo plano, então o slot fica livre na hora e o disco volta em alguns minutos. Restos de uma remoção interrompida por reinício são apagados na próxima.
+
+### `automacli oom`
+
+Lista os serviços e processos das tasks que foram mortos por falta de memória, lendo o journal do sistema. Sem `journalctl`, usa o `OOMKilled` que o Docker registra, sem motivo nem slice.
+
+| Flag | Descrição |
+|---|---|
+| `--since` | Período: `30min`, `2h`, `7d`, `today` ou uma data. Padrão: `24h`. |
+| `-s`, `--slot` | Só as mortes de um slot. |
+| `-j`, `--json` | Saída em JSON. |
+
+```text
+$ automacli oom --since 3h --slot 4
+QUANDO                O QUÊ                       CAUSA   MOTIVO
+05/10/2026, 17:56:57  marketplace-front (slot 4)  oomd    memory pressure for /automacli.slice being 83.39% > 60.00% for > 10s
+05/10/2026, 17:57:26  necso-front (slot 4)        oomd    memory pressure for /automacli.slice/automacli-slot4.slice being 62.69% > 60.00% for > 10s
+
+2 morte(s). Mais afetados:
+    1×  marketplace-front (slot 4)
+    1×  necso-front (slot 4)
+```
+
+A coluna **CAUSA** diz quem matou: `oomd` é o systemd-oomd reagindo à pressão de memória no slice; `kernel` é o OOM killer do kernel: o teto `MemoryMax` de um slice ou a memória da máquina esgotada. O **MOTIVO** mostra qual slice estourou: o do slot ou o global `automacli.slice` (todas as stacks juntas). Detalhes em [Isolamento de recursos](isolamento.md#saber-o-que-foi-morto).
+
+## Monitor
+
+### `automacli monitor`
+
+Sobe o servidor de monitoramento **Node (legado)** em primeiro plano. O motor padrão é o daemon Rust `automacli-monitord`; veja [Monitor](monitor.md) e `automacli monitor setup`.
+
+| Flag | Descrição |
+|---|---|
+| `-p`, `--port` | Porta HTTP. Padrão: `7777`. |
+| `--http-only` | Só o servidor HTTP, sem a dica sobre o MCP. É o que o serviço systemd usa. |
+| `--watch` / `--no-watch` | Recarrega `config.json`, `repos/*.yml` e `templates/` quando mudam. Ligado por padrão. |
+| `--notify` / `--no-notify` | Liga ou desliga as notificações de desktop, vencendo o `notifications` do `config.json`. |
+| `--mcp-only` | Só o servidor MCP, por stdio. |
+| `--no-notify` | Desliga a notificação de desktop quando um serviço é morto por falta de memória. |
+
+### `automacli ui`
+
+Abre o [painel web](monitor.md#painel-web) do monitor no navegador (`http://localhost:<porta>/ui/`). Antes, confere se o
+monitor responde em `/api/health`; se não responde, mostra como subi-lo (`systemctl --user start automacli-monitor` quando o
+serviço está instalado, senão `automacli monitor`) e sai com código 1.
+
+| Flag | Descrição |
+|---|---|
+| `-p`, `--port` | Porta do monitor. Padrão: a do serviço systemd instalado (`--port` no `ExecStart`), ou `7777`. |
+| `--no-open` | Só imprime a URL, sem abrir o navegador. |
+| `--start` | Se o monitor não estiver no ar, inicia em segundo plano (pelo serviço systemd quando instalado, senão um processo `monitor --http-only`) e espera ele responder. |
+| `-j`, `--json` | Saída em JSON: `{ok, url, port, started, opened, network, passwordConfigured}`. |
+
+O navegador é aberto com `xdg-open` (`open` no macOS). Se já existe um link de leitura (`ui share`), o comando também mostra o link de rede e se a senha das ações remotas está definida.
+
+### `automacli ui share`
+
+Cria (ou mostra) o link de leitura do painel para outros aparelhos da **rede local**: um `http://<ip>:<porta>/ui/?v=<token>` por IP da máquina. O token fica em `monitor.panel.viewToken` do `config.json`. É HTTP sem TLS: não use em Wi-Fi público. Veja [Acesso de outros aparelhos](monitor.md#acesso-de-outros-aparelhos).
+
+| Flag | Descrição |
+|---|---|
+| `--rotate` | Troca o token: links e sessões de leitura anteriores deixam de valer (o monitor relê o config sozinho). |
+| `-p`, `--port` | Porta do monitor. Padrão: a do serviço systemd instalado, ou `7777`. |
+| `-j`, `--json` | Saída em JSON: `{created, rotated, links, port, passwordConfigured}`. |
+
+### `automacli ui password`
+
+Define a senha que libera as **ações** (parar/subir stack, remover, terminal etc.) do painel aberto em outro aparelho. Pede a senha duas vezes, sem eco, com no mínimo 8 caracteres, e grava só um hash scrypt em `monitor.panel.passwordHash`. Trocar a senha encerra todas as sessões admin abertas, sem reiniciar o monitor.
+
+| Flag | Descrição |
+|---|---|
+| `--clear` | Remove a senha: as ações remotas voltam a ficar desligadas (`403 password-not-set`) e as sessões caem. |
+
+### `automacli mcp setup|config|status [CLIENTE]`
+
+Liga o MCP do monitor a um assistente de IA. Clientes: `claude-code`, `codex`, `gemini`, `cursor`, `windsurf`,
+`vscode`, `claude-desktop` ou `all` (todos os encontrados na máquina). Veja [MCP para agentes de IA](mcp.md).
+
+| Ação | O que faz |
+|---|---|
+| `setup [CLIENTE]` | Registra o servidor pela CLI do cliente quando existe (`claude mcp add` etc.), senão grava o arquivo de configuração dele, preservando outros servidores. Sem cliente, pergunta entre os instalados. |
+| `config [CLIENTE]` | Imprime o trecho para colar: JSON de `mcpServers` (padrão), TOML para `codex`, JSON de `servers` para `vscode`. |
+| `status` | Para cada cliente: ligado, instalado sem o MCP, ou não encontrado. |
+
+| Flag | Descrição |
+|---|---|
+| `--dry-run` | Mostra o comando que rodaria ou o arquivo que gravaria, sem fazer nada. |
+| `--file` | Grava no arquivo de configuração mesmo quando o cliente tem CLI. |
+
+### `automacli monitor setup`
+
+Instala o monitor como serviço systemd do usuário, iniciado no login, e escolhe o motor: o daemon Rust
+`automacli-monitord` (padrão quando o binário vem na instalação) ou o servidor Node (legado). Troca, rollback e o que
+muda em [Monitor](monitor.md#motor-daemon-rust-padrao-e-servidor-node-legado). Idempotente.
+
+| Flag | Descrição |
+|---|---|
+| `--engine rust\|node` | Motor. `rust` grava `automacli-monitord.service`, desabilita o Node, sobe o daemon e registra o MCP HTTP no Claude Code; `node` é o rollback (registra com `--legacy`). |
+| `--dry-run` | Imprime as units e os comandos, sem gravar nem executar. |
+| `-p`, `--port` | Porta HTTP. Padrão: `7777`. |
+| `--monitord-bin` | Caminho do `automacli-monitord`, quando não é o da instalação nem o do `PATH`. |
+| `--status` | Mostra qual motor está ativo. |
+| `--remove` | Remove os dois serviços. |
+
+### `automacli agent setup`
+
+Grava a unit systemd de usuário do daemon dos agentes (`~/.config/systemd/user/automacli-agentd.service`), recarrega o
+systemd e a habilita com `enable --now`. O `ExecStart` aponta para o `automacli-agent` desta instalação (o link em
+`~/.local/bin`, o do pacote em `/usr/bin` ou, na falta deles, o do `PATH`). Idempotente: com a unit igual não reescreve
+nada. Se a unit existia com outro `ExecStart`, atualiza e só reinicia o daemon quando se confirma, por
+`automacli-agent list`, que não há sessões vivas; com sessões vivas (ou sem conseguir consultar) apenas avisa, porque
+reiniciar encerra os agentes. Detalhes em [Agentes](agentes.md#subir-o-daemon).
+
+| Flag | Descrição |
+|---|---|
+| `--no-start` | Só grava a unit e recarrega o systemd; não habilita nem inicia. |
+
+## Utilitários
+
+### `automacli update`
+
+Atualiza o próprio automacli para a última release, respeitando o versionamento semântico: correções (`patch`) e
+novidades compatíveis (`minor`) são aplicadas; um salto de versão maior (`major`), que pode trazer mudanças
+incompatíveis, só com `--major`.
+
+| Flag | Descrição |
+|---|---|
+| `-c`, `--check` | Só verifica: diz se há versão nova e de que tipo, sem instalar. |
+| `--major` | Permite atualizar para uma versão maior. |
+| `--json` | Resultado em JSON: `current`, `latest`, `diff`, `newer`, `installMethod`, `action`, `command`. |
+
+O que o comando faz depende de como esta cópia foi instalada:
+
+| Instalação | O que acontece |
+|---|---|
+| Executável do instalador (`~/.local/share/automacli`) | Baixa o tarball da versão nova, confere o SHA-256 pelo `SHA256SUMS` do release e troca o diretório de uma vez, como o `install.sh`. Depois liga em `~/.local/bin` (ou `$AUTOMACLI_BIN`) os binários dos agentes que o tarball traz e, se o `automacli-agentd` estiver ativo, avisa que ele só usa a versão nova após `systemctl --user restart automacli-agentd` (o `update` nunca reinicia nada). |
+| Pacote da distribuição (`/opt/automacli`) | Mostra o comando do gerenciador (`apt`, `dnf`, `zypper` ou `yay`), que é quem deve atualizar. |
+| Código-fonte | Mostra `git pull && pnpm install && pnpm build`. |
+
+Além do comando, qualquer execução no terminal avisa, no máximo uma vez por dia, quando existe versão nova (a consulta
+fica em cache em `~/.cache/automacli/update-check.json`). O aviso não aparece com `--json`, fora de um terminal, no
+monitor, nem com `AUTOMACLI_NO_UPDATE_CHECK=1`.
+
+### `automacli outdated`
+
+Procura pacotes npm desatualizados no diretório atual.
+
+| Flag | Descrição |
+|---|---|
+| `-d`, `--directory` | Diretório a examinar. |
+| `-f`, `--filter` | Regex de nomes de pacote (ex.: `^@minha-org`). Padrão: `packageFilter` da configuração. |
+| `--no-dev` | Ignora `devDependencies`. |
+| `-j`, `--json` | Saída em JSON. |
+
+### `automacli cleanup`
+
+Apaga diretórios descartáveis (`node_modules`, `dist`, `coverage`...) a partir do diretório atual.
+
+| Flag | Descrição |
+|---|---|
+| `-p`, `--patterns` | Nomes de diretório a apagar, separados por espaço. |
+| `-s`, `--save <padrões>` | Só grava os padrões em `~/.cleanup_patterns`, usados nas próximas execuções, e sai sem apagar nada. Não combina com `-p` nem com `--verdaccio*`. |
+| `-i`, `--interactive` / `--no-interactive` | Pergunta antes de apagar. Ligado por padrão; `--no-interactive` exige `-p`. |
+| `--verdaccioAll` | Apaga todo o armazenamento do Verdaccio (`verdaccioStoragePath`). |
+| `--verdaccioScope` | Apaga só os pacotes de um escopo, ex.: `@minha-org`. Faz `sudo chown` do armazenamento antes de apagar. |
+| `-v`, `--verbose` | Mostra no spinner o diretório sendo removido. |
+
+### `automacli setup [BRANCH]`
+
+Faz `stash`, troca para a branch principal, `pull` e `stash apply` no repositório atual; com `BRANCH`, repete para essa branch. Com `all`, faz o mesmo em todos os repositórios de `setup.repos` da [configuração global](instalacao.md#configuracao-global).
+
+A branch principal é a de `origin/HEAD` (senão `main`), salvo quando o caminho contém uma chave de `setup.branchOverrides`.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/monitor.md
+---
+
+# Monitor
+
+O monitor é um servidor local que reúne o estado de todas as tasks: git, pull request, containers, uso de CPU e memória. Ele expõe os dados por HTTP (para painéis e aplicativos) e por MCP (para agentes de IA).
+
+O motor padrão é o daemon Rust `automacli-monitord` (binário no mesmo pacote do automacli, uns 10 MB de memória e CPU
+zerada em regime). O servidor Node (`automacli monitor`) continua no pacote como **legado**, para o rollback, e será
+removido depois de um tempo de uso do daemon.
+
+```sh
+automacli monitor setup           # troca para o daemon Rust, instala como serviço e inicia no login
+automacli monitor setup --status  # qual motor está ativo
+automacli monitor                 # (legado) servidor Node em primeiro plano, http://localhost:7777
+```
+
+::: warning Atenção
+A API **não tem autenticação** e aceita requisições de qualquer origem (CORS aberto). Deixe-a acessível só em redes em que você confia, ou atrás de uma VPN como Tailscale ou WireGuard.
+:::
+
+## O que é coletado
+
+| Dado | Fonte | Atualização |
+|---|---|---|
+| Arquivos não commitados, branch publicada e commits atrás do remoto | `git status`, `ls-remote` e `fetch` na task (o nome da branch vem do diretório) | 60 s |
+| Containers em execução | `docker compose -p <projeto> ps` | 15 s |
+| Pull request, revisões e checks | API do GitHub (precisa de `githubToken`) | 5 min |
+| Tamanho aparente | `du` | 5 min |
+| Uso real de disco (só btrfs) | `btrfs filesystem du` | 30 min, em segundo plano |
+| CPU e memória por serviço | `docker stats`, agrupado pelos labels do Compose | 5 s, últimos 5 min |
+| URLs dos serviços | [`urls`](perfil.md#urls) do perfil | a cada consulta |
+| Mortes por falta de memória | journal do sistema (systemd-oomd e kernel), só nos cgroups do automacli; sem `journalctl`, o `OOMKilled` registrado pelo Docker | 30 s |
+| Recursos da stack de cada task (dependências declaradas e conexões reais aos compartilhados) | compose da task (`depends_on` e variáveis de ambiente), um `docker inspect` em lote e `/proc/<pid>/net/tcp` de cada container das stacks | 10 s, só enquanto há stack de task no ar; sob demanda na rota |
+| Atualização dos repos base | `git fetch`, `pull`, codegen e testes do perfil | `baseRepo.autoUpdate.every` de cada repositório |
+
+As estatísticas cobrem qualquer projeto compose em execução na máquina, não só as tasks.
+
+## Disco: aparente e real
+
+Com reflink, as tasks compartilham blocos com o repo base. Ferramentas como `du` não sabem disso e contam cada arquivo inteiro, então dez tasks de 9 GB parecem ocupar 90 GB quando ocupam uma fração. O monitor informa os dois números:
+
+| Campo | O que é |
+|---|---|
+| `apparentBytes` | Soma do tamanho dos arquivos, como `du` mostra. É quanto ocuparia **sem** o btrfs. |
+| `exclusiveBytes` | Blocos que só aquela task usa. É o que volta para o disco ao apagá-la. |
+| `total.realBytes` | Ocupação de verdade do diretório das tasks: o exclusivo de todas, mais o compartilhado contado uma vez. |
+| `total.savedBytes` | Economia do reflink: aparente − real. |
+| `total.sharedBytes` | Blocos compartilhados entre tasks, contados uma vez. |
+
+Cada task traz `storage: {apparentBytes, exclusiveBytes}`, e a resposta de `/api/branches` traz `storage: {measuredAt, measuring, supported, total}` com o resumo. `/api/storage` devolve o relatório inteiro: `{durationMs, measuredAt, measuring, supported, tasks: {<diretório>: {apparentBytes, exclusiveBytes}}, total}`. O campo `sizeBytes` continua sendo o tamanho aparente.
+
+A medição lê os extents de todos os arquivos e leva alguns minutos de CPU, por isso roda em segundo plano com prioridade mínima, no máximo a cada 30 minutos e só quando alguém consulta a API. Até a primeira terminar, `storage` vem `null`. Fora de btrfs não há dado de compartilhamento: `supported` vem `false` e vale só o `sizeBytes`.
+
+## API HTTP
+
+| Método | Rota | Resposta |
+|---|---|---|
+| `GET` | `/api/health` | `{status, uptimeMs, configLoadedAt}` |
+| `GET` | `/api/self` | Custo do próprio monitor: memória, CPU, processos filhos e tráfego do GitHub. Veja [O custo do monitor](#o-custo-do-monitor). |
+| `GET` | `/api/branches` | Todas as tasks, cada uma com `agents` (sessões de agente) e, na raiz, `agentd`. |
+| `GET` | `/api/branches/:dirName` | Uma task, pelo nome do diretório. `404` se não existir. |
+| `GET` | `/api/branches/:dirName/changes` | Commits, arquivos e não commitado da task em relação à principal, mais o `lifecycle`. |
+| `GET` | `/api/tasks/:dirName/resources` | Recursos que a stack da task usa: por serviço da task e por serviço compartilhado. Veja [Recursos da stack](#recursos-da-stack). `404` se a task não existir. |
+| `GET` | `/api/overview` | Resumo: repositórios, repo base, slots, compartilhados, tasks por ciclo de vida, disco. |
+| `GET` | `/api/summary` | Resumo compacto para o telefone: containers no ar e com problema, stacks, tasks (slot, containers, CPU e memória da última amostra, disco real e aparente, URLs, PR com review e checks, arquivos não commitados, `canDelete`), compartilhados, OOM em 24 h, disco real total e espaço. Veja [Acesso do telefone](#acesso-do-telefone). |
+| `GET` | `/api/devices` | Aparelhos pareados: escopo, desativado, último acesso, IP, pedidos e conexões abertas. |
+| `GET` | `/api/events?since=` | Resumo e alertas em Server-Sent Events. `since` (ou o cabeçalho `Last-Event-ID`) reenvia o que o cliente perdeu; veja [Eventos](#eventos). |
+| `GET` | `/api/agents` | Sessões de agente do `automacli-agent` e o estado do daemon: `{agentd: "up" | "down", sessions}`. Veja [Monitor, API e MCP](./agentes.md#monitor-api-e-mcp). |
+| `GET` | `/api/agents/stream` | Eventos das sessões em Server-Sent Events (`snapshot`, `session`, `removed`, `state`). |
+| `POST` | `/api/agents` | Inicia um agente: `{dirName | taskDir, prompt?, name?}`. Exige escopo de controle fora da máquina. |
+| `POST` | `/api/agents/:id/stop` · `/kill` | Pede para encerrar / mata o agente. |
+| `DELETE` | `/api/agents/:id` | Esquece a sessão (só as que já saíram). |
+| `GET` | `/api/shared` | Serviços compartilhados de cada repositório e onde rodam. |
+| `GET` | `/api/diagnose?task=` | Achados do diagnóstico, com severidade e correção; `task` filtra. |
+| `GET` | `/api/queues?task=` | Filas SQS por task: nome, `visible` (aguardando consumidor), `inFlight` (em processamento), `delayed` e `state`, mais `endpoint` da API e `ui` (interface web do ElasticMQ); com ElasticMQ compartilhado, separadas por slot pelo sufixo. `task` filtra. |
+| `GET` | `/api/stats` | Histórico de CPU/memória de cada projeto compose. |
+| `GET` | `/api/stats/:project` | Histórico de um projeto. |
+| `GET` | `/api/stats/:project/services` | Histórico por serviço de um projeto. |
+| `GET` | `/api/stats/:project/stream` | O mesmo, em Server-Sent Events a cada 5 s. |
+| `GET` | `/api/oom?since=24h` | Serviços e processos mortos por falta de memória no período. |
+| `GET` | `/api/base` | Histórico das atualizações dos repos base (status, commits, passos e saída). |
+| `GET` | `/api/storage` | Uso real de disco: total e por task. `null` até a primeira medição terminar. |
+| `POST` | `/api/storage/refresh` | Dispara uma nova medição de disco (ignorado se já houver uma em andamento). |
+| `POST` | `/api/cache/invalidate` | Descarta os caches de git, containers, PR, OOM e `du` (não a medição de disco real) e força nova coleta. |
+| `GET` | `/dashboard/:project` | Página HTML com gráficos ao vivo do projeto. |
+
+As rotas `GET /api/*` de dados respondem `{data, timestamp}`. `/api/health` responde `{status, uptimeMs, configLoadedAt}`, os `POST` respondem `{message}` e um caminho inexistente responde `{error}` com 404. O stream SSE envia o array de serviços direto, sem envelope.
+
+### Formato de uma task
+
+```json
+{
+  "dirName": "task-minha-feature-minha-org-minha-api",
+  "directory": "/home/voce/tasks/task-minha-feature-minha-org-minha-api",
+  "branch": "minha-feature",
+  "owner": "minha-org",
+  "repo": "minha-api",
+  "uncommittedFiles": 2,
+  "pushedToRemote": true,
+  "behindRemoteCount": 0,
+  "sizeBytes": 734003200,
+  "storage": {"apparentBytes": 734003200, "exclusiveBytes": 52428800},
+  "slot": {"slot": 2, "composeProjectName": "minha-api-slot2", "createdAt": "2026-10-05T12:00:00.000Z"},
+  "stackRunning": true,
+  "runningContainers": ["api", "web"],
+  "unhealthyContainers": [{"service": "worker", "state": "exited:137"}],
+  "urls": {"api": "http://localhost:4200", "web": "http://localhost:3200"},
+  "changes": {"baseBranch": "main", "aheadOfBase": 3, "behindBase": 0, "mergedIntoBase": false, "remoteBranchExists": true, "unpushedCommits": 0, "changedFilesCount": 7, "lastCommitAt": "2026-10-05T11:50:00.000Z"},
+  "lifecycle": {"state": "in-review", "canDelete": false, "reasons": ["PR #128 aprovado, aguardando merge"], "blockers": ["2 arquivo(s) não commitado(s)"], "warnings": ["stack no ar: será parada ao apagar"], "wouldFree": {"slot": 2, "exclusiveBytes": 52428800}},
+  "pr": {
+    "number": 128,
+    "title": "Minha feature",
+    "url": "https://github.com/minha-org/minha-api/pull/128",
+    "state": "approved",
+    "reviewState": "approved",
+    "reviewCount": 1,
+    "mergeable": true,
+    "mergeableState": "clean",
+    "checks": [{"name": "ci", "state": "success"}]
+  },
+  "oomKills": [],
+  "lastScannedAt": "2026-10-05T12:34:56.000Z"
+}
+```
+
+`oomKills` traz as mortes por falta de memória no slot da task nas últimas 24 horas, no formato abaixo. `changes` resume a diferença em relação à branch principal e `lifecycle` diz em que ponto a task está e se pode ser apagada; os dois estão explicados em [MCP para agentes de IA](mcp.md#ciclo-de-vida-de-uma-task). `unhealthyContainers` lista serviços em `restarting` ou parados com erro.
+
+`sharedInUse` (em cada task de `/api/branches`) é o resumo barato desse uso, vindo do último resultado em cache: `null` quando o uso real não pôde ser lido ou ainda não foi coletado, ou a lista dos compartilhados com conexões, `[{"service": "database", "connections": 4}]` (vazia sem nenhum em uso). Nunca espera uma coleta.
+
+### Recursos da stack
+
+`GET /api/tasks/:dirName/resources` responde:
+
+```json
+{
+  "data": {
+    "collectedAt": "2026-11-28T14:30:00.000Z",
+    "services": [
+      {"service": "api", "running": true, "state": "running", "cpuPercent": 3.2, "memoryMb": 412, "dependsOnShared": ["database", "redis"]}
+    ],
+    "shared": [
+      {"service": "database", "running": true, "declared": true, "connections": 4, "from": [{"service": "api", "connections": 3}, {"service": "worker", "connections": 1}]},
+      {"service": "elasticmq", "running": true, "declared": false, "connections": 0, "from": []}
+    ]
+  },
+  "timestamp": "2026-11-28T14:30:00.000Z"
+}
+```
+
+| Campo | Significado |
+|---|---|
+| `collectedAt` | Quando a coleta foi feita. A rota reaproveita uma coleta de até 10 s. |
+| `services[].service` | Serviço da stack da task: os do compose (sem os compartilhados) mais qualquer container do projeto que esteja no ar. |
+| `services[].running`, `state` | Se o container está rodando e o estado do Docker (`running`, `exited`, `restarting`...); `state` é `null` sem container. |
+| `services[].cpuPercent`, `memoryMb` | Última amostra do `docker stats`; `null` com o container parado ou sem amostra. |
+| `services[].dependsOnShared` | Compartilhados que o serviço **declara** usar: `depends_on` dos arquivos de `compose.files` (o override remove os compartilhados do `depends_on`, por isso ele não conta) e variáveis de ambiente cujo valor aponta para um compartilhado. O ambiente é o **real do container** (`docker inspect`, já com o `env_file`), rodando ou parado; sem container, vale o do compose. Veja [como o ambiente é lido](#como-o-ambiente-e-lido). |
+| `shared[]` | Todos os compartilhados do repositório (`shared.services` do perfil), do mais usado ao menos usado (depois os declarados, depois por nome). |
+| `shared[].running` | O compartilhado está no ar (no projeto do repo base ou, se ele ainda roda num slot, nesse projeto). |
+| `shared[].declared` | Algum serviço da task declara depender dele. |
+| `shared[].connections` | Conexões TCP estabelecidas **agora** vindas da stack da task para esse compartilhado; `0` sem uso (ou com o compartilhado parado). `null` quando o `/proc` do container não pôde ser lido (rootless, sem permissão, sem PID): o uso real fica indisponível, sem erro, e `declared` continua valendo. |
+| `shared[].from` | Serviços da task que mantêm essas conexões, do que mais usa ao que menos usa. |
+
+O uso real vem do kernel, sem root, e é medido **do lado do cliente**: o monitor lê `/proc/<pid>/net/tcp` e `tcp6` de cada container em execução das tasks (e do repo base, compartilhados inclusos) e pega as conexões ESTABLISHED que o container abriu (porta local que não escuta; loopback fica de fora). O destino (IP e porta remotos) conta como um compartilhado quando:
+
+* o IP é de um container compartilhado no ar (em qualquer rede dele) e a porta é uma em que ele escuta (`EXPOSE` ou porta mapeada); ou
+* o IP é da própria máquina (interfaces, bridges do Docker, gateways das redes, loopback, `host.docker.internal` quando o container o define) e a porta é uma **publicada no host** por um compartilhado.
+
+O serviço de origem e a task vêm do container do cliente (rótulos do compose). Uma conexão de outro compartilhado (ex.: `opensearch-dashboards` → `opensearch-node1`) conta para a task do repo base, com o serviço de origem.
+
+Por que do lado do cliente: as stacks das tasks não estão na rede dos compartilhados (ficam em `<projeto>-slotN_default`) e falam com eles pelo IP da máquina e a porta publicada (`REDIS_HOST=192.168.0.188`). Esse tráfego passa pelo NAT do Docker, então dentro do compartilhado a origem aparece como o gateway da rede (`172.x.0.1`) e não dá para saber quem conectou; do lado da máquina não há socket do `docker-proxy` e o `conntrack` pede root. Já no `/proc` do cliente a conexão aparece com o destino real. Cada conexão tem um só dono (o cliente), então não há dupla contagem; por isso a contagem do lado do servidor foi removida, e um cliente fora de container (processo na própria máquina) não entra, pois não pertence a nenhuma task. Um container cujo `/proc` não pode ser lido não contribui; se nenhum cliente for legível, `connections` fica `null`. Continua uma rodada de `docker ps` e um `docker inspect` em lote por coleta (cerca de 150 ms com ~40 containers). Um instantâneo de conexões abertas mostra quem usa agora; um cliente que abre e fecha uma conexão por pedido pode não aparecer entre as coletas.
+
+#### Como o ambiente é lido
+
+O valor da variável vira dependência quando: (1) é o nome do serviço compartilhado ou do container (`DB_HOST=database`, `redis://redis:6379`); ou (2) é um endereço da máquina (IP, `localhost`, `host.docker.internal`, `host-gateway`) com uma porta publicada por um compartilhado, na mesma string (`192.168.0.188:3306`, `http://192.168.0.188:9324/...`) ou no par `<PREFIXO>_HOST` + `<PREFIXO>_PORT` (`REDIS_HOST` + `REDIS_PORT`, `DB_HOST` + `DB_PORT`). Não contam: IP da máquina com porta que nenhum compartilhado publica, `_PORT` sem `_HOST`, `_HOST` sem porta e `${VAR}` sem padrão. Só o nome do serviço sai na resposta; valores (que podem ter senha) nunca são registrados nem devolvidos.
+
+A heurística de variáveis de ambiente é conservadora: o valor inteiro precisa ser o host de um compartilhado, `host:porta` ou uma URL (`redis://redis:6379`); `${VAR:-padrão}` vale pelo padrão; um nome solto (sem porta nem esquema) só conta em variável de endereço (`*_HOST`, `*_URL`, `*_ENDPOINT`, `*_ADDR`, `*_SERVER`, `*_DSN`...), para `CACHE_DRIVER=redis` não virar dependência. `env_file` e `${VAR}` sem padrão não são resolvidos.
+
+A coleta periódica (a cada 15 s) só roda enquanto há stack de task, fora o repo base, no ar. Sem ela, a rota coleta sob demanda e `/api/branches` usa o que houver em cache, sem esperar.
+
+::: info Composes com muitos aliases YAML
+O compose de desenvolvimento do monorepo reaproveita âncoras (`&x`, `<<: *x`) em dezenas de serviços. O pacote `yaml`
+do Node recusava arquivos com mais de 100 aliases (*Excessive alias count*), o coletor tratava isso como "arquivo
+inválido" e **não listava nenhum serviço** desse compose: os cinco `necso-api-*` e a dependência `adm-api → elasticmq`
+só apareciam no daemon Rust, que lê o arquivo inteiro e estava certo. O limite do coletor Node subiu para 10 000
+aliases (com teste); com o motor Node em uma versão anterior, `resources` mostra só os serviços com container no ar.
+:::
+
+### Formato de uma morte por falta de memória
+
+```json
+{
+  "at": "2026-10-05T20:57:26.998Z",
+  "kind": "oomd",
+  "slot": 4,
+  "service": "web",
+  "composeProject": "minha-api-slot4",
+  "container": "minha-api-slot4-web-1",
+  "containerId": "71e074b70d13...",
+  "process": null,
+  "unit": "docker-71e074b70d13....scope",
+  "cgroup": "/automacli.slice/automacli-slot4.slice/docker-71e074b70d13....scope",
+  "reason": "memory pressure for /automacli.slice/automacli-slot4.slice being 62.69% > 60.00% for > 10s"
+}
+```
+
+`kind` é `oomd` (pressão de memória no slice) ou `kernel` (OOM do kernel: teto `MemoryMax` do slice ou memória do sistema esgotada; `process` traz o nome do processo quando lido do journal). `service`, `composeProject` e `container` são `null` para processos do host e para containers removidos antes de o monitor os ter visto.
+
+`pr.state` é `draft`, `merged`, `closed`, `approved` (aberto e aprovado) ou `open`; `reviewState` é `approved`, `changes_requested`, `pending` ou `none`; `checks[].state` é `success`, `failure`, `error` ou `pending`.
+
+`slot` e `urls` são `null` em tasks clonadas com `--no-slot` (nelas `stackRunning` é `false` e `runningContainers` é `[]`); `urls` também é `null` quando o perfil da task é inválido. `pr` é `null` sem token ou sem pull request.
+
+### Formato das estatísticas
+
+`/api/stats` devolve `[{composeProjectName, history}]`; `/api/stats/:project` devolve só o `history` do projeto; `/api/stats/:project/services` e o `/stream` devolvem um item por serviço, do mais pesado para o mais leve:
+
+```json
+[
+  {
+    "service": "api",
+    "history": [{"cpuPercent": 3.2, "memoryMb": 412, "timestamp": "2026-10-05T12:34:50.000Z"}]
+  }
+]
+```
+
+`history` guarda até 60 amostras, uma a cada 5 segundos. O `docker stats` só roda enquanto alguém consome estatísticas (`/api/stats*`, o stream, `/dashboard/:project`, `/api/summary` e `/api/events` abertos): cada pedido mantém a coleta ligada por 60 segundos, e sem consumidor ela para. A primeira requisição depois de um período parado dispara uma amostra e responde com ela.
+
+## O custo do monitor
+
+O monitor é um observador e não deve pesar mais do que aquilo que observa. O daemon Rust se contém por construção (sem varredura periódica, `MemoryMax=96M`, `CPUWeight=idle`); a lista abaixo descreve o motor Node (legado), que se contém assim:
+
+* **Unidade systemd com limites.** `monitor setup` grava `Nice=10`, `CPUWeight=idle`, `IOSchedulingClass=idle`, `MemoryHigh=384M`, `MemoryMax=768M` e `TasksMax=96`. Para valer numa instalação antiga, rode `automacli monitor setup` de novo e `systemctl --user restart automacli-monitor`.
+* **Ações pesadas fora do cgroup.** `clone`, `base update` (inclusive o agendado por `baseRepo.autoUpdate`, que roda `automacli base update` num scope e lê o resultado do histórico; sem `systemd-run` atualiza dentro do monitor como antes; se o processo termina sem gravar resultado, o monitor avisa uma vez e espera 5 min, 15 min, 1 h e no máximo 6 h entre as tentativas) e o `rm -rf` da lixeira rodam num scope próprio (`systemd-run --user --scope --slice=automacli.slice --nice=10`, com `ionice -c3` dentro) quando o `systemd-run` existe; assim não contam no `MemoryMax` do monitor. Sem `systemd-run`, são criados como antes. `AUTOMACLI_NO_SCOPE=1` desliga o scope.
+* **Um scan por vez.** Chamadas simultâneas de `scanAll` (observador de 30 s, rotas HTTP, MCP) dividem o mesmo scan; ele examina no máximo 4 tasks ao mesmo tempo. `scanOne` reaproveita o scan de menos de 10 s.
+* **Um `docker ps -a` para todas as stacks** por scan (cache de 25 s), no lugar de um `docker compose ps` por task. Os campos `stackRunning`, `runningContainers` e `unhealthyContainers` são os mesmos.
+* **GitHub com memória.** Um endpoint que responde 403 (token sem permissão, como `check-runs`) fica desligado por 24 h e é registrado uma vez no log; o campo `checks` continua com o que os outros endpoints devolvem. Quando `x-ratelimit-remaining` zera, ou há `retry-after`, o coletor pausa até o reset e as tasks mantêm o último PR conhecido.
+* **Ações invalidam só a task.** Parar, subir e remover uma task descartam o cache dela e o instantâneo do Docker; `/api/cache/invalidate`, mudança de config e as ações de compartilhados continuam zerando tudo.
+* **Lixeira devagar.** O `rm -rf` roda com `nice -n 19 ionice -c3`, um por vez: uma remoção que chega no meio espera a anterior terminar.
+
+`GET /api/self` mede o resultado:
+
+```json
+{
+  "data": {
+    "rssBytes": 142606336,
+    "cpuSeconds": 12.4,
+    "uptimeSeconds": 3600,
+    "liveChildren": 2,
+    "spawnsPerMinute": 18,
+    "githubCallsPerHour": 40,
+    "githubAvoidedPerHour": 310
+  }
+}
+```
+
+| Campo | O que é |
+|---|---|
+| `rssBytes` | Memória residente do processo do monitor (os filhos não entram). |
+| `cpuSeconds` | CPU acumulada do processo (usuário + sistema). Compare duas leituras para obter o uso por intervalo. |
+| `liveChildren` | Filhos diretos vivos agora, lidos de `/proc/<pid>/task/<pid>/children`; `null` se o kernel não expõe. |
+| `spawnsPerMinute` | Processos criados no último minuto pelos pontos contados: git (coletores, `simple-git`, sync, mãe), `du`, `docker`, `clone`, `base update` e lixeira. |
+| `githubCallsPerHour` | Requisições enviadas ao GitHub na última hora. |
+| `githubAvoidedPerHour` | Requisições que o cache negativo ou a pausa por limite evitaram na última hora (os "403 evitados"). |
+
+## Acesso do telefone
+
+O monitor escuta em todas as interfaces, mas só a própria máquina usa a API sem autenticação (painel, CLI, `curl` local), seja por `localhost`, seja por um IP dela mesma, como o painel Quickshell faz. De fora, cada pedido precisa do token de um aparelho pareado. Sem nenhum aparelho pareado, pedidos de fora recebem `401`.
+
+```sh
+automacli monitor pair s24              # token com controle (parar e iniciar stacks) e QR code
+automacli monitor pair tablet --read-only
+automacli monitor pair --list           # último acesso, IP e conexões abertas de cada aparelho
+automacli monitor pair --disable s24    # o token para de valer e as conexões caem; --enable reativa
+automacli monitor pair --revoke s24
+```
+
+Cada aparelho tem um **escopo**: `control` (padrão ao parear) pode chamar as ações abaixo; `read` só lê (`POST` responde `403`). Aparelhos pareados antes de existir escopo contam como `read`: pareie de novo para ganhar controle. `--disable` mantém o aparelho no `config.json` mas recusa o token e fecha as conexões de eventos dele na hora; `--revoke` apaga. `GET /api/devices` lista os aparelhos com último acesso, IP, quantidade de pedidos e conexões abertas (o token nunca sai da máquina; só os últimos 6 caracteres).
+
+| Método | Rota | Ação |
+|---|---|---|
+| `POST` | `/api/tasks/:dirName/stack/stop` | Para a stack da task (recusa se ela hospeda os compartilhados). |
+| `POST` | `/api/tasks/:dirName/stack/start` | Sobe a stack: `commands.start` do perfil ou `docker compose -p <projeto> -f <arquivos> -f <override> up -d` dentro da task. |
+| `POST` | `/api/tasks/:dirName/remove` | Apaga a task como `automacli branches --remove`: só quando o ciclo de vida diz que pode (`canDelete`); sem `force`. |
+| `POST` | `/api/tasks/:dirName/parent` | Define a task-mãe: corpo `{"branch": "<branch-mãe>"}`; `{"branch": null}` limpa e volta à inferência. Responde `{data: <task>}`. Veja [Task-mãe](#task-mae-e-subtarefas). |
+| `POST` | `/api/tasks/:dirName/terminal` | Abre um terminal na máquina (`202 {ok: true}`), na pasta da task; com `{"container": "<serviço>"}`, um shell dentro do serviço compose (`docker compose -p <projeto> exec`). Da própria máquina ou de uma sessão com senha ([acesso de outros aparelhos](#acesso-de-outros-aparelhos)); aparelho pareado, mesmo de controle, recebe `403`. |
+| `POST` | `/api/tasks/:dirName/sync` | O "Atualizar" do painel: traz a branch principal (`{"from": "base"}`, padrão) ou a da mãe (`"parent"`) para a task. Veja [Atualizar uma task](#atualizar-uma-task). |
+| `POST` | `/api/shared/:owner/:repo/up` | Sobe (ou migra para o repo base) os compartilhados. |
+| `POST` | `/api/shared/:owner/:repo/down` | Para os compartilhados; o monitor só os sobe de novo no próximo boot ou com `shared up`. |
+
+As ações de stack, remoção e compartilhados respondem `{data: {ok, message, steps}}` com `200` quando fizeram e `409` quando se recusaram (motivo em `message`); task inexistente é `404`. As três ações novas (`parent`, `terminal`, `sync`) respondem erros como `{error}` em português. Da própria máquina não precisam de token. Depois de qualquer ação sobre uma task, o monitor descarta o cache dela e emite o evento `task-changed` (`data: {dirName, action}`) em `/api/events`, para o painel recarregar.
+
+### Proteção contra CSRF
+
+Como o painel roda num navegador, um site qualquer aberto nele poderia mandar um `POST` para `localhost:7777`. Nos métodos que mudam estado (tudo que não é `GET`, `HEAD` ou `OPTIONS`), um pedido com cabeçalho `Origin` só passa se a origem for a do próprio monitor: `http://localhost:<porta>`, `http://127.0.0.1:<porta>` ou `http://<IP da máquina>:<porta>`. Qualquer outra origem recebe `403`. Pedidos sem `Origin` (`curl`, app Android, CLI, scripts) continuam passando, porque navegadores sempre mandam `Origin` em `POST` entre origens. O CORS também só libera origens externas para leitura (`GET`): o preflight de uma escrita vinda de outro site não recebe `Access-Control-Allow-Origin`. Abrir o painel por um nome de máquina (em vez de `localhost` ou do IP) é bloqueado.
+
+O QR code é um link `automacli://pair?url=…&token=…&name=…` que o app do automacli abre ao ser lido pela câmera. O token vai em `Authorization: Bearer <token>` ou, para um `EventSource` de navegador, em `?token=`. Os aparelhos ficam em `monitor.devices` do `config.json`; parear e revogar valem assim que o monitor relê o arquivo, sem reiniciar. Não há TLS: o acesso é pensado para a rede local (o app só conecta quando está no mesmo Wi‑Fi do PC).
+
+## Acesso de outros aparelhos
+
+Além do app (token de aparelho), o painel web abre em outro computador ou tablet da **rede local**, com dois níveis. Os segredos ficam em `monitor.panel` do `config.json`: `viewToken` (32 bytes em base64url) e `passwordHash` (`scrypt$N$r$p$sal$hash`, sal novo por senha; a senha nunca é gravada).
+
+```sh
+automacli ui share              # link de leitura por IP da rede: http://<ip>:7777/ui/?v=<token>
+automacli ui share --rotate     # novo token: links e sessões de leitura antigos deixam de valer
+automacli ui password           # define a senha das ações (pede duas vezes, sem eco, mínimo 8 caracteres)
+automacli ui password --clear   # remove a senha: ações remotas desligadas
+```
+
+| Nível | Como entra | O que pode |
+|---|---|---|
+| Leitura | Abrir o link com `?v=<token>`: o painel chama `GET /api/panel/view?v=…`, ganha o cookie `automacli_view` e tira o token da URL. | Só `GET`/`HEAD`: ver tasks, recursos, eventos (SSE). |
+| Admin | `POST /api/panel/login {"password": "…"}`: cookie `automacli_admin`, sessão de 12 h sem renovação. | Leitura e todas as ações (parar/subir stack, atualizar, remover, task-mãe, compartilhados) e **abrir o terminal**, que abre no desktop do monitor, não no navegador. |
+| Aparelho pareado | `Authorization: Bearer <token>` (app Android), como antes. | Leitura; escrita só com escopo `control`. **Não abre terminal**, nem o de controle (`403`). |
+| Local | Pedido da própria máquina. | Tudo, sem senha, como sempre. |
+
+Rotas do painel, sempre acessíveis (só o necessário para o front se autenticar; todas com `Cache-Control: no-store`):
+
+| Rota | Resposta |
+|---|---|
+| `GET /api/panel/view?v=<token>` | `204` com cookie de leitura; `401 {error}` se o token for inválido. |
+| `GET /api/panel/session` | `{local, viewer, admin, passwordConfigured, adminExpiresAt}`. |
+| `POST /api/panel/login` | `200 {adminExpiresAt}`; `400` corpo inválido; `401` senha errada; `409` sem senha configurada; `429` com `Retry-After` depois de 5 erros em 15 min (por IP; acerto zera). |
+| `POST /api/panel/logout` | `204`; apaga a sessão e o cookie. |
+
+Qualquer outra rota de fora da máquina sem permissão responde `401`/`403` com `{error, needs}`: `needs: "view"` (falta o link), `"password"` (falta a senha) ou `"password-not-set"` (`403`: nenhuma senha definida, então ações remotas estão desligadas). `/dashboard/:project` segue a regra de leitura; `/ui/*` (arquivos estáticos) não exige nada.
+
+Detalhes de segurança:
+
+* O cookie de leitura guarda um HMAC do token, não o token. O cookie de admin é um valor aleatório de 32 bytes cuja sessão só existe na memória do monitor: reiniciar o monitor encerra todas as sessões admin. Ambos são `HttpOnly` e `SameSite=Strict`.
+* `ui share --rotate` invalida os cookies de leitura; `ui password` (trocar) e `ui password --clear` invalidam as sessões admin. O monitor relê o `config.json` sozinho, sem reiniciar.
+* Escrita remota por cookie exige `Origin` igual à origem do monitor (a [proteção contra CSRF](#protecao-contra-csrf) sozinha deixaria passar um pedido sem `Origin`).
+* Senha, token, cookie e hash nunca vão para o log. Respostas de `/api/` e `/ui/` saem com `Referrer-Policy: no-referrer` e `X-Content-Type-Options: nosniff`.
+* **Não há TLS.** Senha, cookies e o link trafegam em HTTP puro na rede: use só em rede local confiável, nunca em Wi-Fi público, e não exponha a porta na internet nem faça redirecionamento de porta no roteador.
+* Revogar: `ui share --rotate` (leitura), `ui password --clear` (ações) e `monitor pair --revoke` (aparelhos).
+
+## Painel web
+
+`automacli ui` abre `http://localhost:7777/ui/`, uma página servida pelo próprio monitor (arquivos de `dist/web`, gerados por `pnpm build`; sem eles, `/ui/` responde um 404 pedindo o build). Ela lista as tasks em árvore, mostra o estado de cada uma e dispara as ações da API acima (parar e subir stack, atualizar, abrir terminal, remover). `/ui/` não exige token: só entrega arquivos estáticos; os dados vêm de `/api/*`, com as mesmas regras de acesso (de outro aparelho, veja [Acesso de outros aparelhos](#acesso-de-outros-aparelhos)).
+
+O terminal que `POST /api/tasks/:dirName/terminal` abre é o `terminal` do `config.json` (padrão `alacritty`; também `foot`, `kitty`, `konsole`, `gnome-terminal` e, genericamente, qualquer um que aceite `-e <comando>`). O monitor precisa de acesso à sessão gráfica (`DISPLAY` ou `WAYLAND_DISPLAY`); um serviço systemd de usuário herda isso quando você importa o ambiente (`systemctl --user import-environment DISPLAY WAYLAND_DISPLAY`).
+
+### Task-mãe e subtarefas
+
+Cada task em `GET /api/branches` traz `parent`: `null` ou `{branch, dirName, source}`. `dirName` é o diretório da task-mãe, ou `null` quando ela já foi removida (o painel mostra a filha como órfã). `source` diz de onde vem a relação:
+
+| `source` | Origem |
+|---|---|
+| `recorded` | `automacli clone --from <mãe>` gravou `parentBranch` no `.slot`. |
+| `manual` | Definida no painel (`POST .../parent`); vence a gravada pelo clone. |
+| `inferred` | Tasks sem `parentBranch`: a mãe é a outra task do mesmo `owner/repo` (exceto o repo base) cuja ponta é ancestral do HEAD da task e não está contida na principal; entre várias, a mais funda (mais commits à frente da principal). Se a candidata tem o mesmo HEAD da task, só vale quando é a única nessa profundidade e foi criada antes (`createdAt` do `.slot`); empate ou data desconhecida deixam `parent` nulo. |
+
+A inferência custa duas chamadas ao git por task (`rev-parse` e `rev-list` contra a principal), com cache de 60 s e no máximo 4 em paralelo; a mãe é achada em memória. `POST .../parent` recusa o repo base (`400`), a task como mãe dela mesma, mãe de outro `owner/repo` e qualquer ciclo.
+
+### Atualizar uma task
+
+`POST /api/tasks/:dirName/sync` com `{"from": "base"}` (padrão: `origin/<branch principal>`) ou `{"from": "parent"}` (`origin/<branch da mãe>`; `400` sem mãe; a branch da mãe precisa estar no remoto). É o botão "Atualizar" do painel Quickshell, sem caminhos fixos e sem shell:
+
+1. Busca a branch no `origin`. Se a task já a contém, responde `200 {data: {updated: false, from, stash: null}}` sem mexer em nada.
+2. Trabalho local (inclusive arquivos novos) vai para um stash `automacli-sync <data ISO>`.
+3. `git merge --no-edit origin/<branch>`. Depois, o stash volta (`git stash pop`).
+4. Remove `.artifact-cache` e recoloca os [templates](perfil.md) do usuário que sobrescrevem arquivos versionados da task (por exemplo scripts pessoais); os demais templates não são tocados.
+5. Responde `200 {data: {updated: true, from, stash}}` (`stash` é a mensagem do stash que guardou e já devolveu o trabalho).
+
+Um conflito, no merge ou na volta do stash, responde `409 {error, conflicts: [arquivos], stash}`. Nada é desfeito: o merge fica aberto para resolver à mão e o stash continua guardado (`git stash list`). Uma nova chamada com o merge aberto também responde `409`. Há uma atualização por task por vez (a segunda concorrente recebe `409`) e cada comando git tem tempo limite.
+
+## Eventos
+
+`GET /api/events` mantém a conexão aberta e manda um evento por linha `data:`, com `id` igual ao número de sequência e `event` igual ao tipo. Ao conectar, o cliente recebe o último resumo; com `since=<id>` (ou `Last-Event-ID`) recebe também o que perdeu enquanto esteve fora. O monitor guarda os últimos 500 eventos; se o cliente perdeu mais do que isso, chega um `event: reset` e ele deve recarregar o estado por `/api/summary`. Um comentário `: ping` a cada 20 s mantém a conexão viva.
+
+| Tipo | Nível | Quando |
+|---|---|---|
+| `summary` | info | O resumo mudou (container subiu ou caiu, stack parou, compartilhado voltou...) ou passaram 2 min desde o último, para CPU e memória seguirem atuais. `data` traz o resumo inteiro. |
+| `container-unhealthy` / `container-recovered` | error / info | Um container entrou em `restarting` ou parou com erro, e quando voltou. |
+| `shared-stopped` / `shared-recovered` | error / info | Um serviço compartilhado parou, e quando voltou. |
+| `space-low` / `space-recovered` | warn ou error / info | Espaço não alocado do btrfs baixo ou crítico. |
+| `oom` | error | Serviço morto por falta de memória (o mesmo que gera a notificação de desktop). |
+| `base-update-failed` | warn | A atualização automática do repo base falhou. |
+| `task-changed` | info | Uma ação (`start`, `stop`, `remove`, `parent`, `sync`) mudou uma task; `data: {dirName, action}`. O painel recarrega só aquela task. Com `action: "resources"`, o que a stack da task usa mudou: um compartilhado passou a ser usado, deixou de ser, ou mudou quem o usa (`sharedInUse` e `/api/tasks/:dirName/resources`). Variar só o número de conexões não gera evento. |
+
+Cada evento tem `key`, que identifica a condição (ex.: `unhealthy:<task>:<serviço>`): o alerta e a recuperação compartilham a mesma `key`, para o cliente apagar a notificação quando o problema some. O observador roda a cada 30 s; o que já estava quebrado quando o monitor iniciou não gera alerta de novo, só aparece no resumo.
+
+## Repos base atualizados sozinhos
+
+Com `baseRepo.autoUpdate.enabled: true` no perfil, o monitor verifica no intervalo configurado se a branch principal avançou e, se avançou, atualiza o repo base, regenera os artefatos, roda os testes declarados e, por fim, o `warmup`. Um repo base com alterações locais não é tocado. Assim o próximo `clone` já parte de um base pronto, sem o prompt de atualização. Falhas no pull, no codegen ou nos testes geram notificação de desktop (`autoUpdate.notify`, ligado por padrão) e aparecem em `automacli base status`. Detalhes em [Perfil → baseRepo](perfil.md#baserepo).
+
+## Serviços compartilhados sempre no ar
+
+Com `shared.autostart: true` no perfil (padrão) e `shared.host: base`, o monitor mantém a stack compartilhada de cada repo base no ar:
+
+* **No boot**: o serviço systemd inicia o monitor, que espera o Docker responder e então sobe os compartilhados que não voltaram sozinhos. Um `automacli shared down` anterior deixa de valer, como o `unless-stopped` do Docker.
+* **A cada minuto**: sobe o que estiver parado (OOM, `make stop` no repo base, Docker reiniciado), a não ser que tenha sido parado de propósito com `automacli shared down`, que grava `.automacli-shared-stopped` no repo base. `automacli shared up` apaga o marcador.
+* **Filas por slot**: as filas `*-slotN` vivem na memória do ElasticMQ e somem quando o container reinicia, e a task passa a receber `QueueDoesNotExist`. O monitor compara as filas esperadas de cada task com as que existem e recria as que faltam.
+
+Para desligar num repositório, `shared.autostart: false` no perfil; vale assim que o arquivo é salvo. As ações aparecem no log com o prefixo `[shared owner/repo]`:
+
+```sh
+journalctl --user -u automacli-monitor -f | grep '\[shared'
+```
+
+## Notificações
+
+Com o monitor em execução, cada serviço morto por falta de memória gera uma notificação de desktop (`notify-send`) em até 30 segundos (no daemon Rust, na hora em que o contador de OOM do cgroup muda), com o nome do serviço, o slot e o motivo. A mesma linha vai para o log do serviço:
+
+```sh
+journalctl --user -u automacli-monitor -f | grep '\[oom\]'     # motor Node; no daemon, o evento `oom` de /api/events
+```
+
+Só são notificadas as mortes que acontecem depois de o monitor iniciar. Para desligar, inicie com `--no-notify` ou defina `"notifications": false` no `config.json`, o que vale também para o serviço systemd, sem reiniciar (no daemon Rust, só na partida).
+
+## MCP
+
+No daemon Rust o MCP vive em `POST/GET /mcp` (HTTP, um para todas as sessões); `automacli monitor --mcp-only` (Node, legado) fala MCP por stdio, um processo por sessão. Os dois dão a um agente de IA o contexto do que o automacli gerencia:
+tasks com ciclo de vida (pode apagar?), mudanças em relação ao repo base, disco real × aparente, serviços
+compartilhados e um diagnóstico com correções. Ferramentas, estados e exemplos em [MCP para agentes de IA](mcp.md).
+
+## Motor: daemon Rust (padrão) e servidor Node (legado)
+
+O monitor tem dois motores com a **mesma API HTTP** (mesmas rotas, mesmos campos, mesmo painel em `/ui/`, mesmo MCP em
+`/mcp` no daemon) e a mesma porta, `7777`. Só um roda por vez.
+
+| | `automacli-monitord` (Rust, padrão) | `automacli monitor --http-only` (Node, legado) |
+|---|---|---|
+| Unit systemd | `automacli-monitord.service` | `automacli-monitor.service` |
+| Memória parado | ~10 MB, `MemoryMax=96M` | dezenas de MB, `MemoryMax=768M` |
+| Coleta | por evento (inotify, eventos do Docker, cgroup); nenhuma rota dispara coleta | varredura a cada 30 s |
+| MCP | dentro do daemon (`/mcp`), um para todas as sessões | um processo `monitor --mcp-only` por sessão |
+
+### Trocar para o daemon Rust
+
+```sh
+automacli monitor setup --engine rust --dry-run   # só mostra as units e os comandos
+automacli monitor setup --engine rust             # troca (é o padrão quando o binário existe na instalação)
+```
+
+O comando, nesta ordem, e de forma idempotente (rodar de novo só atualiza os caminhos e reinicia):
+
+1. grava `~/.config/systemd/user/automacli-monitord.service`, com os mesmos limites de CPU, IO e memória do
+   exemplo `system/automacli-monitord.service` (`Nice=10`, `CPUWeight=idle`, `IOSchedulingClass=idle`,
+   `MemoryHigh=48M`, `MemoryMax=96M`, `TasksMax=32`) e `ExecStart` com o caminho absoluto do binário da instalação,
+   `--port 7777 --bind 0.0.0.0 --cli <launcher do automacli> --web-root <dist/web da instalação>`;
+2. para e desabilita `automacli-monitor.service` (a unit Node fica no disco, para o rollback);
+3. habilita e (re)inicia `automacli-monitord`, e espera `GET /api/health`;
+4. roda `automacli mcp setup claude-code --port 7777`, que registra o MCP HTTP do daemon no Claude Code (reinicie a
+   sessão do Claude Code depois);
+5. liga o *linger* do usuário, para o serviço rodar sem sessão aberta.
+
+Os pacotes (`.deb`, `.rpm`, AUR) trazem também `/usr/lib/systemd/user/automacli-monitord.service`, **sem habilitar**:
+o `monitor setup` é que liga. Para trocar a porta use `--port`; para um binário de outro lugar, `--monitord-bin`.
+
+### Voltar para o Node (rollback)
+
+```sh
+automacli monitor setup --engine node
+```
+
+Para e desabilita o daemon Rust, regrava `automacli-monitor.service` com os limites de sempre (`MemoryMax=768M`...),
+sobe o servidor Node e registra o MCP com `--legacy` (`monitor --mcp-only`). Os dados não mudam de lugar: os dois
+motores só leem o mesmo `config.json`, os mesmos perfis e as mesmas tasks.
+
+`automacli monitor setup --status` mostra qual unit está ativa e habilitada e quem responde na porta;
+`automacli monitor setup --remove` remove as duas units.
+
+### O que muda com o daemon Rust
+
+As rotas e o formato do JSON são iguais; `automacli-monitord diff --old <url do Node> --new <url do daemon>`
+compara os dois campo a campo. As diferenças de semântica conhecidas:
+
+**Git e GitHub**
+
+* Sem `git fetch`: `pushedToRemote` vem de um `git ls-remote` por repositório a cada 5 minutos; `behindRemoteCount`
+  usa a referência de tracking local (`remoteAheadUnfetched` avisa quando o remoto andou).
+* `uncommittedFiles` atualiza quando o índice muda e a cada 5 ou 30 minutos (o Node refaz a cada 60 s).
+* O GitHub é consultado por GraphQL, uma consulta por repositório; frescor de 3 min (PR aberto), 60 min (fechado) e
+  10 min (sem PR), e logo depois de o `HEAD` mudar.
+* `docker compose ps` sem `-a`, como no Node: containers `exited` não aparecem (`--include-exited` muda isso).
+
+**Disco, memória e URLs**
+
+* `sizeBytes` são os extents alocados do btrfs (coluna Total do `btrfs filesystem du`), não `du -sb`; o painel usa
+  `storage`.
+* Mortes por falta de memória: lidas do contador `oom_kill` do cgroup. As do `systemd-oomd` depois da partida só
+  entram no histórico na partida seguinte (que lê o journal das últimas 24 h), e as por contador não trazem o nome do
+  processo. `get_oom_kills` com `since` maior que 24 h só vê o que o daemon reteve.
+* As `urls` vêm dos YAML do compose, sem `docker compose config` (não resolve `extends` nem `include`).
+* `summary` é coalescido em 10 s e a recuperação de um container só é avisada 2 minutos depois de ele estabilizar.
+
+**Painel, aparelhos e ações**
+
+* O login por senha e o cookie do painel (`automacli ui password`, `ui share`: `/api/panel/login`, `/view`,
+  `/logout`) **não foram portados**; o acesso por aparelho pareado com token funciona.
+* O SSE de um aparelho desativado fecha no próximo *heartbeat* (no Node, na hora).
+* Uma falha do CLI ao remover uma task volta como `409` com `ok: false` (no Node, `500`).
+* As ações pesadas (`clone`, `base update`, lixeira, remover, sync) rodam o launcher do automacli (`--cli`) num scope
+  próprio, como no Node.
+
+**Notificações, repos base e compartilhados**
+
+* A notificação de desktop (`notify-send`) das mortes por falta de memória, o agendador de `baseRepo.autoUpdate`, o
+  autostart dos compartilhados e os alertas ficam ligados por padrão, como no Node. `--no-notify`,
+  `--no-base-update` e `--no-shared-autostart` os desligam.
+* O `notifications` do `config.json` é lido na partida; mudar o arquivo pede `systemctl --user restart
+  automacli-monitord` (o Node recarrega sozinho).
+* `resources`: as dependências declaradas leem o compose inteiro. O Node tinha um defeito que escondia serviços de
+  composes com muitos aliases YAML (veja [Recursos da stack](#recursos-da-stack)), já corrigido.
+
+**MCP**
+
+* As chaves JSON das respostas saem em ordem alfabética (igualdade semântica).
+* `update_base_repo` devolve `pid: null` (roda desacoplado, com o mesmo log do Node).
+* Os formatos HTTP do Cursor, do Gemini CLI e do VS Code ainda não foram validados nos clientes reais.
+
+### Logs e reinício
+
+```sh
+journalctl --user -u automacli-monitord -f
+systemctl --user restart automacli-monitord     # depois de atualizar o automacli
+```
+
+`automacli update` e o `install.sh` ligam `~/.local/bin/automacli-monitord` ao binário novo e avisam quando a unit está
+ativa e precisa reiniciar (reiniciar o monitor é seguro: ele só observa).
+
+## Serviço systemd (motor Node)
+
+Só vale com `--engine node`. `automacli monitor setup --engine node` cria `~/.config/systemd/user/automacli-monitor.service` (com os limites de [O custo do monitor](#o-custo-do-monitor)), habilita o serviço e liga o *linger* do usuário, para ele rodar sem sessão aberta.
+
+```sh
+journalctl --user -u automacli-monitor -f
+systemctl --user restart automacli-monitor     # depois de atualizar o automacli
+```
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/app.md
+---
+# App para o telefone (Android)
+
+Um app leve para acompanhar o monitor do automacli pelo celular, **só quando o telefone está no mesmo Wi‑Fi do PC**: widget na tela inicial com os containers no ar, notificação quando um serviço falha e, no Android 16+ (One UI 8+), os containers em execução no Now Bar como Live Update. Nada passa pela nuvem; fora da rede do PC o app não usa rede nem bateria.
+
+## Instalar
+
+1. Baixe o APK: [app-latest em automacli-releases](https://github.com/Gustavo210/automacli-releases/releases/tag/app-latest) (link fixo, atualizado a cada merge na `main` que toque em `android/`). Também fica como artefato de cada execução do workflow *App Android*.
+2. Instale pelo navegador do telefone (permita instalar de fontes desconhecidas para o navegador).
+3. No PC, com o monitor rodando como serviço (`automacli monitor setup`), pareie:
+
+```sh
+automacli monitor pair s24
+```
+
+4. Aponte a câmera do telefone para o QR code. O app abre, guarda a URL e o token (só de leitura) e já conecta. Sem QR code, preencha a URL (`http://<ip-do-pc>:7777`) e o token à mão na tela de configurações.
+
+## O que ele faz
+
+| Recurso | Como funciona |
+|---|---|
+| **Tela principal** | O mesmo formato do painel do PC: disco real, aparente e economia do reflink no topo, busca, e um card por task com slot (`UP S35` quando no ar), disco real e aparente, arquivos não commitados, estado do PR, chips de review e checks, gráfico de CPU e memória ao vivo (a cada 5 s com a tela aberta) e os botões **PR**, **Links**, **Recursos** e **Remover** (só quando o ciclo de vida permite; o motivo aparece embaixo). |
+| **Widget** | Três tamanhos: pequeno (containers, stacks, disco real e aparente), médio (mais duas tasks) e grande (até sete tasks com a situação: mergeada, pronta para merge, checks, review; atalho `#PR` que abre o GitHub e botão *recursos* que abre o app na task). Cores do tema do aparelho. Fora da rede mostra o último estado com a idade. |
+| **Modo apresentação** | Botão *Apresentar*: tela preta pura para o AMOLED, brilho reduzido, sempre ligada, retrato ou paisagem. O conteúdo é o gráfico de CPU e memória de cada stack no ar ocupando a tela (lado a lado em paisagem, em faixas em retrato), com os valores atuais em números grandes, lido a cada 5 s; as tasks paradas viram só uma contagem. Contra burn‑in, o conteúdo desloca alguns pixels a cada minuto e o relógio muda de canto; sem animações, só recompõe quando chega evento. Toque para sair. |
+| **Notificação fixa** | Exigência do Android para a conexão ficar aberta, e útil: "48 containers em 2 stacks" ou "Fora da rede do PC". |
+| **Now Bar / Live Update** | No Android 16+ a notificação fixa pede para ser promovida: aparece no Now Bar do One UI com uma barra verde (no ar) e vermelha (com problema). Precisa permitir "notificações ao vivo" para o app nos ajustes do Android. Pode ser desligado no app. |
+| **Alertas** | Container em restart ou parado com erro, serviço compartilhado parado, disco btrfs baixo, serviço morto por falta de memória, falha na atualização do repo base. A notificação some sozinha quando o monitor avisa que resolveu. |
+| **Catch‑up** | Ao voltar para a rede, o app pede ao monitor o que perdeu desde o último evento; alertas de quando você estava fora chegam nessa hora. |
+| **Recursos** | Memória e CPU por stack (soma do `docker stats`) na lista, e por serviço ao tocar na task; disco real em btrfs por task e no total, com o que o reflink poupa. |
+| **Links** | Ao tocar na task, todas as URLs dela abrem no navegador do telefone. Nomes como `*.devtest` só resolvem se o DNS do Wi‑Fi do telefone apontar para o PC (o `dnsmasq` compartilhado atende na porta 53). |
+| **Ações** | Parar ou iniciar a stack de uma task e subir ou parar os serviços compartilhados, com confirmação. Exige aparelho pareado com escopo `control` (padrão de `automacli monitor pair`); com `--read-only` os botões respondem que o aparelho só lê. |
+| **Atualização** | Em Configurações, *Verificar atualização* consulta a release `app-latest` no GitHub (única coisa que usa internet), baixa o APK e abre o instalador. Só atualiza por cima se o APK do CI estiver assinado com a mesma chave (`setup-signing.sh`). |
+
+## Como ele se conecta
+
+O app observa o Wi‑Fi. Em qualquer rede nova, tenta o monitor por 3 segundos; se responde, abre o fluxo de eventos ([`/api/events`](monitor.md#eventos)) e fica nele; se não responde, é outra rede, e ele tenta de novo a cada minuto sem alarde. O tráfego é amarrado à interface Wi‑Fi, então funciona mesmo quando o Wi‑Fi não tem internet e o Android preferiria o 4G. O token é só de leitura ([Acesso do telefone](monitor.md#acesso-do-telefone)).
+
+## Aparelhos pareados
+
+`automacli monitor pair --list` mostra cada aparelho com escopo, último acesso, IP e quantas conexões de eventos estão abertas agora. `--disable <nome>` corta o acesso na hora (as conexões caem e o token é recusado) sem apagar o pareamento; `--enable` reativa; `--revoke` apaga. Detalhes em [Monitor → Acesso do telefone](monitor.md#acesso-do-telefone).
+
+## Samsung (One UI)
+
+* Em **Ajustes > Apps > automacli > Bateria**, escolha *Sem restrições* e tire o app da lista de *apps que dormem*; senão o One UI encerra a conexão depois de alguns dias.
+* O app usa dois caminhos para o Now Bar ao mesmo tempo: o Live Update do Android 16 e o que os apps parceiros do Samsung usam (extras `android.ongoingActivityNoti.*` com o `meta-data` `com.samsung.android.support.ongoing_activity`, como o Samsung Health). Em Config há ainda o toggle *Estilo nativo Samsung*, que troca o Live Update pelo estilo oculto `OngoingActivityStyle` do Gravador de Voz; nenhum dos dois é API pública, então o diagnóstico mostra o que o aparelho aceitou.
+* Para o Now Bar, dois ajustes: **Ajustes > Notificações > Configurações avançadas > Notificações ao vivo** e permita o automacli; e, como o Now Bar só mostra apps parceiros por padrão, ligue **Opções do desenvolvedor > Notificações ao vivo para todos os apps**. O app tem um diagnóstico em Config (permissão, elegibilidade e se a notificação foi promovida).
+* Depois de reiniciar o telefone, o app volta sozinho se estava ligado.
+
+## Compilar
+
+O projeto fica em `android/` (Kotlin, Jetpack Compose, Glance, OkHttp; sem Firebase). Fora do pacote npm. Com o SDK do Android instalado:
+
+```sh
+cd android
+./gradlew :app:assembleDebug      # app/build/outputs/apk/debug/app-debug.apk
+./gradlew :app:assembleRelease    # minificado (~4 MB); sem chave, assinado com a de debug
+```
+
+O workflow `.github/workflows/android.yml` compila em todo push ou PR que toque `android/` e, na `main`, publica a release rolante `app-latest`. Para o APK do CI atualizar por cima do instalado, a chave precisa ser sempre a mesma: rode uma vez `android/scripts/setup-signing.sh`, que cria `~/.config/automacli/app-release.jks` e grava os secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` e `ANDROID_KEY_PASSWORD` no repositório. Guarde o `.jks` e o `.env` ao lado: perdê-los obriga a trocar de chave e reinstalar.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/mcp.md
+---
+
+# MCP para agentes de IA
+
+O monitor do automacli fala [MCP](https://modelcontextprotocol.io) (Model Context Protocol). Ligado a um assistente
+como Claude Code, Cursor ou Codex, ele dá ao modelo o contexto do que está rodando na máquina: quais branches estão
+clonadas, em que slot, se a stack está no ar, se o PR foi mesclado, o que cada task mudou em relação ao repo base,
+quanto disco ela ocupa de verdade e se os serviços compartilhados estão de pé. Com isso o agente consegue responder
+"posso apagar essa task?", liberar slots, e diagnosticar e corrigir problemas sem que você precise traduzir o estado
+da máquina para ele.
+
+## Ligar em um comando
+
+Um comando por cliente. Ele usa a CLI do cliente quando existe (`claude mcp add`, `codex mcp add`, `gemini mcp add`,
+`code --add-mcp`) e, nos outros, grava o arquivo de configuração sem mexer no que já está lá:
+
+::: code-group
+
+```sh [Claude Code]
+automacli mcp setup claude-code
+```
+
+```sh [Codex CLI]
+automacli mcp setup codex
+```
+
+```sh [Gemini CLI]
+automacli mcp setup gemini
+```
+
+```sh [Cursor]
+automacli mcp setup cursor
+```
+
+```sh [Windsurf]
+automacli mcp setup windsurf
+```
+
+```sh [VS Code]
+automacli mcp setup vscode
+```
+
+```sh [Claude Desktop]
+automacli mcp setup claude-desktop
+```
+
+```sh [Todos]
+automacli mcp setup all        # todos os clientes encontrados na máquina
+```
+
+:::
+
+Depois, reinicie o cliente (ou a sessão) e pergunte: "o que o automacli está gerenciando?".
+
+```sh
+automacli mcp setup            # sem argumento: escolhe entre os clientes instalados
+automacli mcp status           # onde já está ligado
+automacli mcp setup cursor --dry-run   # mostra o que faria, sem gravar
+```
+
+### Daemon `automacli-monitord`: um servidor para todas as sessões
+
+O daemon `automacli-monitord` é o motor padrão do [monitor](monitor.md#motor-daemon-rust-padrao-e-servidor-node-legado):
+o MCP vive dentro dele (`http://127.0.0.1:7777/mcp`, na mesma porta do painel e da API) e o `setup` registra esse
+endpoint HTTP nos clientes que falam HTTP (Claude Code, Cursor, Gemini CLI, VS Code), em vez de um processo Node por
+sessão. Para Codex, Windsurf e Claude Desktop ele registra a ponte `automacli-monitord mcp-stdio` (poucos MB, sem Node),
+que repassa o stdio ao daemon; com o daemon parado a ponte responde ao handshake e a cada ferramenta com `o monitor
+(automacli-monitord) não está rodando: systemctl --user start automacli-monitord`.
+
+A troca inteira, com o registro no Claude Code, é um comando; o rollback é outro:
+
+```sh
+automacli monitor setup --engine rust      # sobe o daemon (porta 7777) e registra o MCP HTTP no Claude Code
+automacli monitor setup --engine node      # rollback: volta o servidor Node e registra com --legacy
+automacli monitor setup --engine rust --dry-run   # mostra as units e os comandos, sem executar
+```
+
+O registro dos outros clientes e as variantes:
+
+```sh
+automacli mcp setup claude-code            # HTTP no daemon (ou o servidor Node, se o daemon não existe)
+automacli mcp setup codex --port 17778     # ponte stdio apontando para outra porta
+automacli mcp setup claude-code --legacy   # servidor Node (monitor --mcp-only), por sessão
+automacli mcp status                       # mostra o daemon e, por cliente, HTTP, ponte ou Node
+```
+
+Sem `--port` nem `AUTOMACLI_MONITORD_PORT`, o `mcp setup` usa a porta da unit instalada pelo `monitor setup` (7777) e,
+sem ela, `7778`.
+
+O endpoint `/mcp` só atende a própria máquina: o pedido tem de vir de loopback ou de um IP desta máquina, com `Host`
+(e `Origin`, se houver) de `localhost`, `127.0.0.1`, `[::1]` ou do IP da máquina na porta do daemon; qualquer outro
+recebe 403, inclusive aparelhos pareados com token válido. As ferramentas, descrições e instruções são as mesmas do
+servidor Node (um teste de paridade falha se divergirem). Diferenças pequenas: chaves JSON em ordem alfabética,
+`update_base_repo` com `pid: null` e `get_oom_kills` com `since` maior que 24 h só vendo o que o daemon reteve.
+
+### À mão
+
+O servidor Node (legado) é `automacli monitor --mcp-only`, por stdio, um processo por sessão do cliente. Para o daemon, veja acima. `automacli mcp config` imprime o trecho pronto para colar
+(`automacli mcp config codex` no formato TOML do Codex, `automacli mcp config vscode` no formato do VS Code):
+
+```json
+{
+  "mcpServers": {
+    "automacli": {"command": "automacli", "args": ["monitor", "--mcp-only"]}
+  }
+}
+```
+
+O `setup` nunca depende do `PATH`, porque clientes gráficos como Cursor e Claude Desktop, e o Claude Code aberto por
+eles, não herdam o `PATH` do seu shell. Instalado pelo release, ele grava o caminho absoluto do executável
+(`~/.local/share/automacli/bin/automacli` ou `/opt/automacli/bin/automacli`), que traz o próprio Node. Rodando do
+código-fonte (`npm link`), grava o Node em uso e o `bin/run.js` absolutos.
+
+O servidor usa o mesmo `config.json` e os mesmos perfis do resto do automacli. O token do GitHub é opcional, mas sem
+ele o ciclo de vida não enxerga PRs e só reconhece uma task como terminada, sem PR, quando ela teve commits próprios (todos já na
+branch principal por merge commit) e não há arquivos não commitados.
+
+::: tip Instruções embutidas
+O servidor envia ao cliente, no handshake, um texto de instruções com os conceitos (task, slot, repo base, ciclo de
+vida, disco real × aparente), a ordem recomendada de uso e a regra principal: **toda tarefa nova começa com
+`create_task`**. Quando você pede "começa a tarefa X" ou "implementa Y na branch Z", o agente cria a task dessa branch
+antes de tocar em código, e nunca desenvolve no repo base nem na task de outra branch. A maioria dos clientes mostra
+as instruções ao modelo automaticamente; você não precisa explicar o automacli no seu prompt.
+:::
+
+## O que o agente passa a saber
+
+| Pergunta | De onde vem a resposta |
+|---|---|
+| Quais branches estão clonadas e em que slot? | `list_tasks`: uma entrada por diretório `task-*`, com `slot`, `pr`, `stack` |
+| Quais estão rodando agora? | `list_tasks` com `filter: running` (containers via `docker compose ps`) |
+| Quais já foram mescladas ou fechadas? | `lifecycle.state` de cada task: `merged`, `closed`, `abandoned` |
+| Posso apagar esta task para liberar o slot? | `lifecycle.canDelete`, com `blockers` (o que impede) e `warnings` |
+| O que ela mudou em relação ao repo base? | `get_task_changes`: commits só dela, arquivos tocados, não commitado, não enviado |
+| Quanto disco ela ocupa de verdade? | `storage.exclusiveBytes` (o que apagar devolve) × `apparentBytes` (o que `du` mostra) |
+| Os serviços compartilhados estão de pé? | `get_shared_services`: cada serviço e o projeto compose onde roda |
+| O repo base está atualizado? | `get_base_repos`: commits atrás da principal, alterações locais, última atualização |
+| O que está errado e como resolver? | `diagnose`: achados com severidade e comando (ou ferramenta MCP) de correção |
+| Cria uma task para esta branch? | `create_task`: o `automacli clone` sem prompts, devolvendo diretório, slot e portas |
+
+## Ciclo de vida de uma task
+
+Cada task recebe um `lifecycle` calculado cruzando o PR no GitHub com o git local:
+
+| `state` | Quando | Pode apagar? |
+|---|---|---|
+| `base` | É o repo base (`task-base-<owner>-<repo>`), origem das outras tasks e host dos compartilhados. | Nunca. |
+| `merged` | PR mesclado, ou, sem PR, a task teve commits próprios, todos já estão na branch principal (por merge commit) e não há arquivos não commitados. Task sem commits próprios nunca é `merged` por esse caminho; fast-forward sem merge commit também não. | Sim, se não houver bloqueio. |
+| `closed` | PR fechado sem merge. | Sim, com aviso para confirmar que o trabalho não volta. |
+| `abandoned` | Nunca teve PR nem branch remota, e o último commit tem mais de 30 dias. | Não: os commits só existem nessa máquina. |
+| `in-review` | PR aberto, em rascunho ou aprovado aguardando merge. | Não. |
+| `in-progress` | Sem PR; branch enviada ou com commits locais. | Não. |
+| `unknown` | Sem dados do git (diretório sem repositório, por exemplo). | Não. |
+
+`canDelete` só é `true` quando o estado é `merged`, `closed` ou `abandoned` **e** não há bloqueio. São bloqueios:
+arquivos não commitados, commits não enviados para a branch remota e commits que não estão nem na principal nem no
+remoto. Avisos (`warnings`) não impedem: stack no ar (será parada ao apagar), PR fechado sem merge.
+
+`wouldFree` diz o que apagar libera: o número do slot e os bytes exclusivos da task, quando o disco já foi medido.
+
+::: warning O PR vence o git
+Um PR mesclado por squash deixa a branch com commits que não são ancestrais da principal, então o git sozinho diria
+"não mesclada". Por isso o estado vem do PR quando há token, e o git é o critério só sem PR. Sem token, uma task
+mesclada por squash fica em `in-progress` até você apagá-la à mão: é o lado conservador.
+:::
+
+## Ferramentas
+
+### Leitura
+
+| Ferramenta | Parâmetros | O que devolve |
+|---|---|---|
+| `get_overview` | — | Repositórios, repo base, slots em uso, serviços compartilhados, tasks por estado, quais podem ser apagadas, disco real × aparente. Comece por aqui. |
+| `list_tasks` | `filter`: `all`, `running`, `finished`, `deletable`, `in-progress`, `in-review`, `base`; `repo`: `owner/repo` | Uma entrada por task: slot, `lifecycle` com resumo em uma linha, PR com checks, containers (inclusive os com problema), mudanças em relação à principal, disco, URLs. |
+| `get_task` | `task`: diretório, branch ou trecho único | O mesmo de `list_tasks` para uma task, mais as mortes por memória das últimas 24 h. |
+| `get_task_resources` | `task` | Recursos que a stack da task usa: por serviço, estado, CPU, memória e os compartilhados de que depende (`dependsOnShared`); por compartilhado, `running`, `declared`, `connections` agora (`null` = uso real indisponível) e `from` (serviços da task). O mesmo de [`/api/tasks/:dirName/resources`](monitor.md#recursos-da-stack). `get_task` e `list_tasks` trazem só o resumo `sharedInUse`. |
+| `get_task_changes` | `task`; `includeFiles` (padrão `true`) | `commits` (até 50), `changedFiles` (até 200), `uncommitted`, `unpushedCommits`, `aheadOfBase`, `behindBase`, `mergedIntoBase`, mais o `lifecycle`. |
+| `get_shared_services` | — | Por repositório: cada serviço compartilhado e o projeto compose onde roda; `healthy: false` quando parado ou rodando dentro de uma task. |
+| `get_storage` | — | Relatório do btrfs: totais aparente, exclusivo, real, economia do reflink, e por task o `exclusiveBytes`, ordenado do maior. Fora de btrfs, só o aparente. |
+| `get_base_repos` | — | Repo base de cada repositório: branch principal, commits atrás do remoto, alterações locais, `autoUpdate` do perfil, resultado da última atualização. |
+| `diagnose` | `task` (opcional) | Achados ordenados por severidade, cada um com `code`, `message` e `fix` (comando ou ferramenta). |
+| `get_queues` | `task` (opcional) | Filas SQS de cada task, com nome e estado (`waiting`, `processing`, `delayed`, `idle`), os três contadores e a URL da interface web do ElasticMQ (`ui`). Com ElasticMQ compartilhado, cada slot vê só as suas, pelo sufixo. |
+| `get_oom_kills` | `since` (padrão `24h`) | Serviços e processos mortos por falta de memória, como `automacli oom`. |
+
+### Ação
+
+| Ferramenta | Parâmetros | O que faz |
+|---|---|---|
+| `create_task` | `branch`, `repo`: `owner/repo`; opcionais `from` (branch de origem, para subtarefas), `baseUpdate` (`skip`, `pull`, `regen`), `slot`, `strategy`, `replace` | `automacli clone` sem prompts: cria a task por snapshot do repo base, aloca o slot, gera o override e injeta os templates. Devolve o JSON do clone (diretório, slot, portas, estratégia, repo base) e as últimas linhas do progresso. |
+| `update_base_repo` | `repo`; `force` | `automacli base update` em segundo plano: pull, regenerar artefatos, testes e pré-aquecimento do perfil. Devolve na hora o arquivo de log; o resultado aparece em `get_base_repos.lastUpdate`. |
+| `start_shared_services` | `repo`: `owner/repo` | `automacli shared up`: sobe os compartilhados no repo base, migrando os que rodam dentro de uma task. |
+| `stop_task_stack` | `task` | `docker compose down` da task, mantendo o diretório. Recusa no repo base que hospeda os compartilhados. |
+| `remove_task` | `task`; `force` (padrão `false`) | `automacli branches --remove`: para a stack, retoma a posse dos arquivos e apaga o diretório (snapshot na hora, ou lixeira com remoção em segundo plano). Só aceita `lifecycle.canDelete: true`; `force` ignora os bloqueios. Recusa task com agente vivo (`force` para os agentes e espera saírem). Nunca apaga o repo base. |
+| `refresh` | — | Descarta os caches e inicia nova medição de disco. |
+| `list_agents` | `task` (opcional) | Sessões do `automacli-agent` e `agentd` (`up`/`down`). Com o daemon parado: `{agentd: "down", agents: []}`. |
+| `start_agent` | `dirName`, ou `branch` + `repo`; `prompt`, `name` | Inicia um agente numa task existente. Nunca no repo base nem na `main`. |
+| `stop_agent` | `id`; `force` | Pede para encerrar a sessão (`force` mata). |
+| `fan_out_agents` | `repo`, `branches` (até 8), `prompt`; `from` | Cria a task de cada branch que não existe e inicia um agente em cada. Para no primeiro `low_memory`/`limit_reached`. Veja [Agentes](./agentes.md#monitor-api-e-mcp). |
+
+`get_branches_status` e `get_branch_detail`, da primeira versão, continuam existindo e devolvem os campos brutos.
+
+Cada ação devolve `{ok, message, steps}`. Quando recusa, `message` explica o motivo e o que fazer antes.
+
+## Diagnóstico
+
+`diagnose` procura, nesta ordem de severidade:
+
+| `code` | Severidade | O que significa | `fix` |
+|---|---|---|---|
+| `shared-stopped` | erro | Serviço compartilhado parado; as tasks não conectam. | `automacli shared up` / `start_shared_services` |
+| `shared-no-base` | erro | O repositório usa compartilhados e não há repo base para hospedá-los. | `automacli clone … -f owner/repo` (oferece criar o base) |
+| `containers-unhealthy` | erro | Container da task em `restarting` ou parado com erro. | `docker compose -p <projeto> logs --tail 50 <serviço>` |
+| `shared-in-task` | aviso | Compartilhado rodando dentro de uma task; parar essa task derruba o das outras. | `automacli shared up` (migra) |
+| `base-behind` | aviso | Repo base atrás da principal; tasks novas nascem desatualizadas. | `automacli base update` |
+| `base-dirty` | aviso | Repo base com alterações locais; a atualização automática o pula. | `git status` no repo base |
+| `slot-port-collision` | aviso | Dois slots publicam portas iguais; as stacks não sobem juntas. | reclonar uma das tasks |
+| `oom-kills` | aviso | Mortes por falta de memória no slot nas últimas 24 h. | `automacli oom --slot N` |
+| `task-finished-blocked` | aviso | Task terminada, mas com trabalho não commitado ou não enviado. | `git status` na task |
+| `task-finished` | info | Task terminada e sem bloqueio: pode ser apagada. | `automacli branches --remove` / `remove_task` |
+| `finished-stack-running` | info | Task terminada com a stack no ar gastando recurso. | `docker compose down` / `stop_task_stack` |
+| `task-far-behind` | info | Task mais de 50 commits atrás da principal. | `git rebase origin/<principal>` |
+| `no-base-repo` | info | Repositório sem repo base: clones completos, sem dependências prontas. | `automacli clone … -f owner/repo` |
+| `storage-freeable` | info | Quanto disco real as tasks terminadas liberariam. | — |
+
+## Um diálogo típico
+
+> **Pessoa:** tem task que eu já posso apagar?
+>
+> **Agente** chama `get_overview`, vê `tasks.deletable: ["task-feat-login-owner-api"]`, chama `get_task` para
+> confirmar `lifecycle`: `merged (pode apagar): PR #312 mesclado; branch remota já apagada`, sem bloqueios, e
+> responde: "A `feat-login` foi mesclada no PR #312 e não tem nada local. Apagar libera o slot 3 e 1,2 GB. Apago?"
+>
+> **Pessoa:** apaga.
+>
+> **Agente** chama `remove_task` com `task: "feat-login"` e relata os passos: stack parada, posse retomada,
+> subvolume apagado.
+
+Para uma task que não terminou, `remove_task` recusa e explica. O agente só deve usar `force: true` depois de você
+confirmar que o trabalho pode ser perdido; as instruções embutidas dizem isso a ele.
+
+## Criar tasks pela IA
+
+`create_task` é o `automacli clone` chamado pelo MCP: a IA informa a branch e o `owner/repo`, e recebe o diretório,
+o slot, as portas por serviço e a estratégia usada. Por baixo, o servidor roda o próprio automacli como subprocesso
+com `--json` e as flags sem prompt, então o comportamento é idêntico ao do terminal: perfil, templates, lixeira,
+tudo igual.
+
+> **Pessoa:** cria uma task para a branch `feat/pagamentos` do `minha-org/minha-api`.
+>
+> **Agente** chama `get_base_repos`, vê o repo base 40 commits atrás, chama `update_base_repo` e avisa: "o repo base
+> está atualizando em segundo plano; crio a task agora a partir dele como está, ou espero?" Depois chama
+> `create_task` com `branch: "feat/pagamentos"` e responde com o diretório e as portas.
+
+Duas regras que as instruções embutidas já dão ao agente:
+
+* Um repo base atrasado é usado como está (`baseUpdate: skip`, o padrão). `regen` dentro do `create_task` funciona,
+  mas pode levar minutos e estourar o timeout do cliente MCP; por isso existe `update_base_repo`, que roda solto.
+* Uma task que já existe dá erro, nunca é apagada; `replace: true` só depois de a pessoa confirmar.
+* Para dividir um trabalho em subtarefas, o agente cria uma task por subtarefa com `from: <branch-mãe>`: a branch
+  nova nasce da branch-mãe (do remoto ou, se ela ainda não foi enviada, da task local dela) em vez da principal. Cada
+  subtarefa tem o próprio slot e a própria stack.
+
+Sem MCP, o mesmo é possível pelo terminal, com as flags do clone:
+[Comandos › clone](comandos.md#sem-terminal-delegar-o-clone-a-uma-ia-ou-a-um-script).
+
+## HTTP
+
+Tudo que o MCP responde também existe na [API HTTP](monitor.md#api-http) do monitor: `GET /api/overview`,
+`GET /api/branches/:dirName/changes`, `GET /api/shared`, `GET /api/diagnose?task=…`, e `lifecycle`, `changes` e
+`unhealthyContainers` em cada task de `GET /api/branches`. As ações ficam só no MCP e no terminal.
+
+## Segurança
+
+O servidor MCP roda por stdio, no seu usuário, só para o cliente que o iniciou. As ações fazem o mesmo que os
+comandos do terminal e respeitam os mesmos limites: nunca apagam o repo base, nunca param os compartilhados por
+uma task, e `remove_task` sem `force` só apaga o que o ciclo de vida liberou. Mesmo assim, configure o cliente para
+pedir confirmação nas ferramentas de ação.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/isolamento.md
+---
+
+# Isolamento de recursos
+
+Opcional. Disponível em Linux com systemd e Docker usando o driver de cgroup `systemd`.
+
+Com várias stacks no ar, um teste descontrolado em uma task pode consumir toda a memória e travar a máquina. Com o isolamento ligado, tudo o que uma task roda entra em um slice systemd próprio, `automacli-slot<N>.slice`, com limite de memória e peso de CPU reduzido (`CPUWeight=50`: a task perde a disputa de CPU para o desktop, sem teto fixo). Quem estoura o limite de memória é morto dentro do slice, e o resto da máquina segue respondendo.
+
+## Ligar
+
+No perfil do repositório:
+
+```yaml
+isolation:
+  enabled: true
+  pidsLimit: 2048
+```
+
+E, uma vez por máquina, instale os slices e os limites a partir do repositório do automacli:
+
+```sh
+sudo bash scripts/install-system-limits.sh   # slices, systemd-oomd, sysctl e daemon.json do Docker
+bash scripts/install-user-limits.sh          # slices da sessão do usuário
+sudo systemctl restart docker                # quando for conveniente
+```
+
+::: warning Atenção
+`install-system-limits.sh` altera `/etc/docker/daemon.json` (define `cgroup-parent`, `live-restore` e, se ainda não houver, `default-address-pools`; guarda um backup em `daemon.json.bak-automacli`) e o primeiro restart do Docker derruba os containers em execução. Leia o script antes de rodar.
+:::
+
+Sem os slices instalados, o `cgroup_parent` ainda agrupa os containers por slot, mas **sem limite de memória nem de CPU**; só o `pids_limit` por container, aplicado pelo Docker, continua valendo.
+
+## Como cada coisa entra no slice
+
+| O que roda | Como entra | Onde ficam os limites |
+|---|---|---|
+| Containers da stack | `cgroup_parent` no override | `/etc/systemd/system/automacli-.slice.d/` |
+| Containers de teste | `cgroup_parent` em `docker-compose.limits.yml`, ao lado de cada `compose.testFile` | idem |
+| Outros containers | `cgroup-parent: automacli.slice` no `daemon.json` | `/etc/systemd/system/automacli.slice` (teto global) |
+| Processos do host | `systemd-run --user --scope --slice=automacli-slot<N>.slice` | `~/.config/systemd/user/automacli-.slice.d/` |
+
+O automacli decide **onde** cada processo roda. **Quanto** ele pode usar fica na pasta `system/` do repositório, nunca no código: tetos globais nos arquivos `.slice`, limites por slot nos `.conf`.
+
+### Arquivos de teste
+
+O Compose rejeita um override que mencione um serviço ausente dos arquivos passados com `-f`. Por isso os testes não podem reaproveitar o override da stack: para cada arquivo com o nome de `compose.testFile`, o automacli grava ao lado um `docker-compose.limits.yml` com os serviços daquele teste e os de `compose.testBaseFiles`. Inclua-o no comando de teste:
+
+```sh
+docker compose -f docker-compose.base.yml \
+  -f apps/api/docker-compose.test.yml \
+  -f apps/api/docker-compose.limits.yml run --rm api
+```
+
+### Processos do host
+
+Para `pnpm`, `jest` e afins rodando fora do Docker, use um wrapper nos seus [templates](instalacao.md#estrutura-do-diretorio-de-configuracao):
+
+```sh
+#!/bin/bash
+# scripts/isolate.sh — uso: scripts/isolate.sh pnpm test
+SLOT=$(grep -oE '"slot":[[:space:]]*[0-9]+' .slot | grep -oE '[0-9]+$' || echo 0)
+exec systemd-run --user --quiet --scope --slice="automacli-slot${SLOT}.slice" -- "$@"
+```
+
+## Saber o que foi morto
+
+Um serviço morto por falta de memória não avisa: o container some ou reinicia, e o sintoma aparece em outro lugar (um `502` no proxy, um teste que termina com `Killed`). Há três formas de ver o que aconteceu:
+
+| Como | Quando usar |
+|---|---|
+| `automacli oom` | Depois do fato: lista quem morreu, quando, em qual slot e por quê. |
+| Notificação do [monitor](monitor.md#notificacoes) | Na hora: aviso de desktop em até 30 segundos. |
+| `GET /api/oom` e o campo `oomKills` de cada task | Para painéis e agentes de IA. |
+
+Como ler o motivo:
+
+* **`memory pressure for /automacli.slice/automacli-slot4.slice`**: o slot 4 sozinho passou do limite. O problema está naquela task.
+* **`memory pressure for /automacli.slice`**: a soma de todas as stacks passou do teto global. Quem morre é o maior consumidor, que pode não ser o culpado. Pare stacks que não está usando.
+* **`limite de memória de ... atingido`** (causa `kernel`): o slice bateu em `MemoryMax`.
+
+Um container é identificado pelo nome do serviço enquanto existir no Docker. Depois de removido, só se o monitor (ou um `automacli oom` anterior) já tinha visto o container; caso contrário aparece como `container <id> (removido)` nas mortes do oomd, ou só com o nome do processo nas mortes do kernel.
+
+## Limites padrão
+
+| Escopo | `MemoryHigh` | `MemoryMax` | Pressão para o oomd matar |
+|---|---|---|---|
+| Containers de um slot | 13 GB | 14 GB | 80% por 20 s |
+| Todas as stacks juntas | 20 GB | 22 GB | 70% por 20 s |
+| Processos do host de um slot | 6 GB | 8 GB | 60% por 20 s |
+| Todos os processos do host juntos | 10 GB | 12 GB | 60% por 20 s |
+
+Os valores partem de uma máquina com 30 GB. Uma stack completa com os front-ends compilando passa de 7 GB; o `MemoryHigh` fica perto do `MemoryMax` de propósito, porque é ao atingi-lo que o kernel começa a frear o grupo, e é essa frenagem que o `systemd-oomd` lê como pressão. Com o High baixo demais, o oomd mata um container durante um pico de compilação mesmo havendo memória sobrando na máquina.
+
+`MemoryHigh` desacelera o grupo antes de matar; `MemoryMax` é o teto. O `systemd-oomd` mata o cgroup (o container, ou o scope do processo do host) que mais pressiona a memória dentro do slice, e o teste falha com `Killed` ou código 137 em vez de travar a máquina.
+
+Para mudar, edite os `.slice` e `.conf` em `system/` e rode os scripts de instalação de novo. Antes de subir um limite, tente reduzir o paralelismo do teste (`--maxWorkers`): o peso de CPU não reduz o número de workers do Jest, que conta as CPUs do host.
+
+::: info Nota
+Nunca coloque o slice da sua sessão gráfica sob o `systemd-oomd`. Em muitos ambientes o compositor, os terminais e o navegador vivem no mesmo escopo, e um kill ali encerra a sessão inteira.
+:::
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/agentes.md
+---
+
+# Agentes (daemon `automacli-agent`)
+
+O `automacli-agent` é um daemon local, escrito em Rust, que mantém sessões interativas do Claude Code vivas em PTYs, uma por task. Funciona como um "mini tmux" feito sob medida: o agente continua rodando mesmo sem nenhum terminal aberto, e qualquer cliente (a CLI `attach`, a TUI, e depois o app GTK4 e o monitor) conecta, vê a tela atual e interage.
+
+Tudo é local: a comunicação é um socket Unix, sem rede.
+
+::: warning Estado do MVP
+O MVP tem o daemon, o protocolo, a biblioteca cliente, a CLI com `attach`, a TUI, o app GTK4 e a integração com o monitor (API HTTP e MCP).
+:::
+
+## Instalar
+
+Cada release do automacli traz os binários dos agentes, compilados com Rust 1.79:
+
+| Binário | O que é | x64 | arm64 |
+|---|---|---|---|
+| `automacli-agent` | Daemon e CLI | sim | sim |
+| `automacli-tui` | Terminal (TUI) | sim | sim |
+| `automacli-gtk` | Painel nativo GTK4 | sim | **não** |
+
+O `automacli-gtk` liga dinamicamente em `libgtk-4` (4.10 ou mais nova: Ubuntu 24.04, Debian 13, Fedora 38 e posteriores) e
+não é cross-compilado, por isso o arm64 não o traz. O Rust é compilado por cross-compilação no CI.
+
+### Pelo instalador (tarball)
+
+O `install.sh` (e o `automacli update`) põe os três binários em `~/.local/share/automacli/bin/` e cria links em
+`~/.local/bin/` para os que existem no tarball. Se já houver um **arquivo comum** com esse nome em `~/.local/bin`
+(binário copiado à mão), ele é trocado pelo link de forma atômica (link temporário + rename); nada além dele é apagado.
+Um link para outro lugar (por exemplo `~/.cargo/bin`) é deixado como está e o instalador avisa.
+
+```sh
+curl -fsSL https://github.com/Gustavo210/automacli-releases/releases/latest/download/install.sh | bash
+```
+
+Quem já tinha uma versão sem os binários no tarball deve rodar o instalador uma vez: o `automacli update` das versões
+anteriores não cria os links.
+
+### Pelo pacote (`.deb`, `.rpm`, AUR)
+
+Os pacotes instalam os binários em `/usr/bin` (links para `/opt/automacli/bin`) e a unit do daemon em
+`/usr/lib/systemd/user/automacli-agentd.service`, com `ExecStart=/usr/bin/automacli-agent daemon`. Nada é habilitado na
+instalação. O GTK4 é só **recomendado** (`Recommends: libgtk-4-1` no deb, `gtk4` no rpm, `optdepends` no AUR), para não
+puxar o GTK num servidor; sem ele, `automacli-gtk` não abre, o resto funciona.
+
+### Pelo código-fonte
+
+O workspace Cargo fica na raiz do repositório (`crates/`), com `rustc 1.79` ou mais novo:
+
+```sh
+cargo install --path crates/agent-cli --locked   # instala ~/.cargo/bin/automacli-agent
+cargo install --path crates/agent-tui --locked   # instala ~/.cargo/bin/automacli-tui
+```
+
+## Subir o daemon
+
+Manualmente, em primeiro plano:
+
+```sh
+automacli-agent daemon
+# opções: --socket <caminho>  --state-dir <diretório>
+```
+
+Como serviço de usuário, o jeito mais simples é o comando do automacli:
+
+```sh
+automacli agent setup              # grava a unit, recarrega o systemd e faz enable --now
+automacli agent setup --no-start   # só grava a unit
+```
+
+Ele grava `~/.config/systemd/user/automacli-agentd.service` com o `ExecStart` apontando para o `automacli-agent` desta
+instalação (o link em `~/.local/bin` ou o de `/usr/bin`). É idempotente. Se a unit já existia com outro `ExecStart`, ela é
+atualizada e o daemon só é reiniciado quando não há nenhuma sessão viva; se houver (ou se não for possível consultar),
+o comando só avisa. A unit gravada por ele, em `~/.config`, tem precedência sobre a do pacote.
+
+Manualmente (a unit de exemplo fica em `system/automacli-agentd.service` e usa `%h/.cargo/bin/automacli-agent`, o caminho
+do `cargo install`; ajuste o `ExecStart` se o binário estiver em outro lugar):
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp system/automacli-agentd.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now automacli-agentd.service
+```
+
+### Atualizar o daemon
+
+`automacli update` e o `install.sh` trocam os binários em disco, mas o daemon em execução continua com o processo
+antigo: ele só usa a versão nova depois de `systemctl --user restart automacli-agentd`. **Reiniciar encerra as sessões
+dos agentes**, então o `update` nunca faz isso sozinho; ele só mostra a dica quando a unit está ativa. Confira antes com
+`automacli-agent list`. Trocar o binário com o daemon rodando é seguro: o daemon aponta os hooks das novas sessões para o
+caminho atual do binário, mesmo depois de a instalação antiga ter sido substituída.
+
+O socket fica em `$XDG_RUNTIME_DIR/automacli/agentd.sock` (fallback `/tmp/automacli-$UID/agentd.sock`), com permissão `0600` em um diretório `0700`. Se já existe um daemon respondendo nesse socket, o novo se recusa a subir; um socket morto (sobra de um crash) é removido.
+
+## Comandos
+
+| Comando | O que faz |
+|---|---|
+| `automacli-agent daemon` | Roda o servidor em primeiro plano |
+| `automacli-agent list [--json]` | Lista as sessões (id, status, clientes, nome, branch) |
+| `automacli-agent start <task_dir> [--prompt "..."] [--name nome]` | Inicia o Claude Code na task e imprime o id da sessão |
+| `automacli-agent attach <id> [--detach-key ctrl+a]` | Conecta o terminal à sessão |
+| `automacli-agent stop <id>` | SIGTERM; se o processo não sair em 5 s, SIGKILL |
+| `automacli-agent kill <id>` | SIGKILL imediato |
+| `automacli-agent forget <id>` | Remove do estado uma sessão já encerrada (`exited` ou `lost`) |
+| `automacli-agent events` | Imprime, em JSON por linha, os eventos de todas as sessões: a `SessionInfo` a cada mudança e `{"removed":"<id>"}` quando uma sessão é esquecida |
+| `automacli-agent hook <Evento>` | Uso interno: chamado pelos hooks do Claude Code (veja abaixo) |
+
+Todos aceitam `--socket <caminho>` para falar com outro daemon.
+
+### Attach e tecla de detach
+
+`attach` coloca o terminal em modo raw, ajusta o PTY ao tamanho do terminal, redesenha a tela atual da sessão e repassa teclado e saída. Mudanças de tamanho da janela (SIGWINCH) são repassadas ao PTY. A tecla de detach padrão é `Ctrl+]` (byte `0x1d`): ela desconecta, restaura o terminal e imprime `desconectado de <nome>`. O agente continua rodando. O terminal é restaurado em qualquer saída (detach, fim da sessão, erro, pânico): saem do modo raw e são desligados mouse, colagem entre colchetes, foco, protocolo de teclado do kitty e tela alternativa, e o cursor volta a aparecer. A entrada é lida com `poll(2)`, sem thread presa depois que a sessão acaba. A mesma implementação (`agent_cli::attach::attach`) é usada pela TUI.
+
+Vários clientes podem conectar na mesma sessão: todos recebem a saída e a entrada de qualquer um é aceita. Quem redimensionou por último define o tamanho do PTY.
+
+## Status das sessões
+
+| Status | Significado |
+|---|---|
+| `starting` | Processo sendo criado |
+| `running` | Agente trabalhando |
+| `waiting_input` | O Claude pediu permissão ou atenção (hook `Notification`) |
+| `idle` | O Claude terminou o turno (hook `Stop`) |
+| `exited` | O processo terminou; `exit_code` traz o código |
+| `lost` | O daemon anterior morreu junto com o PTY; só a última tela resta |
+
+Para o Claude Code, o daemon grava um `settings.json` por sessão com hooks `UserPromptSubmit` e `SessionStart` (running), `Notification` (waiting_input) e `Stop` (idle). Cada hook roda `<caminho absoluto de automacli-agent> hook <Evento>`, que lê o JSON do hook no stdin e avisa o daemon usando `AUTOMACLI_AGENT_ID` e `AUTOMACLI_AGENT_SOCK` do ambiente. O `hook` nunca falha e não imprime nada: se o daemon sumiu, o agente não é afetado.
+
+## O que o daemon recusa
+
+O `start` é recusado, com um código estável de erro, quando:
+
+| Código | Motivo |
+|---|---|
+| `task_not_found` | O diretório não existe ou não é um repositório git |
+| `base_repo_forbidden` | O diretório se chama `task-base-*`: o repo base nunca recebe agente |
+| `main_branch_forbidden` | A branch atual é `main` ou `master` |
+| `limit_reached` | Já há `max_sessions` sessões vivas (padrão 4) |
+| `low_memory` | `MemAvailable` está abaixo de `min_available_mib` (padrão 4096) |
+| `agent_not_found` | Agente desconhecido ou binário `claude` não encontrado |
+
+## Configuração
+
+Opcional, em `~/.config/automacli/agents.json` (ausente = padrões; JSON inválido é erro, para que um typo não desligue um limite):
+
+```json
+{
+  "max_sessions": 4,
+  "min_available_mib": 4096,
+  "detach_key": "ctrl+]",
+  "claude_bin": "/home/voce/.local/bin/claude",
+  "deny": ["Bash(rm -rf*)"]
+}
+```
+
+| Campo | Padrão | Descrição |
+|---|---|---|
+| `max_sessions` | `4` | Máximo de sessões vivas |
+| `min_available_mib` | `4096` | Memória disponível mínima para iniciar uma sessão |
+| `detach_key` | `ctrl+]` | Tecla de detach do `attach` (`ctrl+<letra>`, `ctrl+]`, `ctrl+\`...) |
+| `claude_bin` | `claude` no `PATH` | Caminho do binário do Claude Code |
+| `deny` | `[]` | Regras extras em `permissions.deny` de cada sessão |
+
+### Variável `AUTOMACLI_AGENT_CMD`
+
+Troca o comando do agente por `sh -c "<valor>"`. Existe para testes e desenvolvimento (por exemplo, um shell falso no lugar do Claude); não use no dia a dia. Nesse modo o `settings.json` ainda é gerado, mas o comando não o recebe.
+
+## Permissões negadas por padrão
+
+Cada sessão do Claude Code sobe com `permissions.deny` para:
+
+```
+Bash(git push*main*)    Bash(git push*master*)    Bash(git push --force*)
+Bash(git merge*main*)   Bash(kubectl*production*) Bash(kubectl config use-context*)
+Bash(argocd*)
+```
+
+::: danger É um cinto de segurança, não uma garantia
+As regras são casamento de padrões sobre o texto do comando e valem no melhor esforço: um comando reescrito, um script ou outra ferramenta pode contorná-las. Elas reduzem o risco de erro do agente; não substituem permissões mínimas nas credenciais nem a proteção de branch no GitHub.
+:::
+
+## Onde fica o estado
+
+`$XDG_STATE_HOME/automacli/agents/` (fallback `~/.local/state/automacli/agents/`):
+
+| Arquivo | Conteúdo |
+|---|---|
+| `sessions.json` | Lista das sessões, gravada de forma atômica (arquivo temporário + rename) |
+| `<id>/screen.ansi` | Última tela formatada, salva a cada 2 s quando muda e na saída |
+| `<id>/output.log` | Histórico bruto da saída, com teto de 2 MiB (gira para `output.log.1`) |
+| `<id>/settings.json` | `settings.json` do Claude Code gerado para a sessão |
+
+Ao subir, sessões que estavam vivas viram `lost` (o PTY morreu junto com o daemon anterior). Continuam listadas, e o `attach` mostra a última tela, até um `forget`.
+
+## Parar o daemon
+
+Ao receber SIGTERM (ou `systemctl --user stop`), o daemon encerra as sessões: SIGTERM nos agentes e, se não saírem em poucos segundos, SIGKILL. As telas são gravadas e as sessões ficam `exited` (ou `lost`, se nem o SIGKILL as encerrar). **Parar o daemon, portanto, não preserva os agentes.** Isso é uma decisão do MVP: um agente sem daemon não teria como ser observado nem controlado.
+
+## TUI (`automacli-tui`)
+
+Terminal para quem prefere teclado: lista as sessões do daemon ao vivo, mostra detalhes da selecionada, anexa ao agente, inicia, para e mata sem sair do terminal. Leve (cerca de 4 MB de memória e 0% de CPU parada) e sem tarefas em loop: só redesenha quando chega um evento do daemon, uma tecla ou o relógio (1 vez por segundo, para a idade das sessões).
+
+```sh
+automacli-tui                       # usa o socket padrão e o monitor em http://127.0.0.1:7777
+automacli-tui --socket /tmp/x.sock  # outro daemon
+# opções: --detach-key ctrl+a  --monitor-url http://host:porta
+```
+
+### Tela
+
+* Cabeçalho: contadores (rodando, esperando você, ociosos, encerrados) e o estado do daemon e do monitor.
+* Lista: status (ícone e cor; `▲ esperando` em amarelo e negrito), nome, branch, idade da última atualização e clientes anexados.
+* Detalhes da selecionada: diretório, branch, ciclo de vida e PR (do monitor), mais `git diff --stat` e `git log --oneline` da branch contra `origin/main` (ou `main`, e `master`). O git roda sob demanda, em outra thread, com cache de 10 s.
+* Barra de mensagem com o código e o texto de qualquer erro do daemon (`limit_reached`, `low_memory`, `base_repo_forbidden`...). Erros nunca derrubam a TUI.
+
+### Teclas
+
+| Tecla | Ação |
+|---|---|
+| `j`/`k`, `↑`/`↓` | Move a seleção |
+| `g` / `G` | Primeira / última |
+| `Ctrl+d` / `Ctrl+u` | Meia página para baixo / cima |
+| `/` | Filtra por nome ou branch (busca por subsequência, sem diferenciar maiúsculas); `Enter` mantém, `Esc` limpa |
+| `Esc` | Na lista: limpa o filtro; sem filtro, limpa as marcas |
+| `Enter` ou `a` | Anexa ao terminal do agente |
+| `Ctrl+]` (ou `detach_key`) | Dentro do agente: desanexa e volta à lista |
+| `n` | Novo agente: escolhe a task e, opcionalmente, escreve um prompt |
+| `Space` | Marca/desmarca a sessão (lote para `s`, `K`, `x`); no seletor de tasks, marca a task |
+| `N` | Com tasks marcadas: vai direto ao prompt e inicia o mesmo prompt em cada uma (fan-out) |
+| `s` | Parar (SIGTERM), pede `y/n` |
+| `K` | Matar (SIGKILL), pede `y/n` |
+| `x` | Esquecer sessões encerradas |
+| `r` | Recarregar tudo (reconecta ao daemon, relê sessões e tasks) |
+| `w` | Pula para a próxima sessão esperando você (dá a volta) |
+| `?` | Ajuda completa |
+| `q`, `Ctrl+c` | Sai |
+
+No seletor de **novo agente**: digitar filtra, `↑`/`↓` (ou `Ctrl+n`/`Ctrl+p`) movem, `Space`/`Tab` marcam várias tasks, `Ctrl+a` marca ou desmarca todas as visíveis e `Enter` segue para o prompt. No prompt, `Enter` ou `Ctrl+s` confirma; `Alt+Enter` ou `Ctrl+j` quebra a linha; `Esc` cancela. Sem tasks marcadas, o agente vai para a task destacada. O seletor nunca oferece o repo base (`task-base-*`) nem tasks na `main`/`master`.
+
+No **fan-out**, cada task marcada recebe uma chamada `start` própria. Se alguma for recusada, abre um resultado com cada task, o código do erro e o motivo; as recusadas continuam marcadas para você tentar de novo.
+
+O **anexar** acontece no próprio processo: a TUI sai da tela alternativa, entrega o terminal ao agente (mesmo fluxo do `automacli-agent attach`) e, ao detach, volta com a seleção, o filtro e as marcas como estavam.
+
+### Offline primeiro
+
+* **Daemon parado:** a TUI abre mesmo assim, mostra um aviso vermelho com o motivo e tenta reconectar sozinha com espera crescente (1, 2, 4, 8 e 10 s). `r` tenta na hora. A lista mostra o último estado conhecido.
+* **Monitor parado:** a TUI continua só com o daemon. A lista de tasks do "novo agente" vem de uma varredura do diretório de tasks (`AUTOMACLI_TASKS_DIR`, senão o `clonePath` do `~/.config/automacli/config.json`, senão `~/tasks`), filtrando `task-base-*`. Com o monitor, o seletor também mostra o ciclo de vida e o PR.
+* O monitor é consultado a cada 30 s (`GET /api/branches`) e quando você aperta `r`. Para outro endereço: `--monitor-url`, `AUTOMACLI_MONITOR_URL` ou `monitor_url` no `agents.json`.
+
+## Protocolo (para clientes)
+
+Respostas do daemon em streams de `subscribe`: `sessions` (estado inicial), `event{session}` a cada mudança e `removed{id}` quando uma sessão é esquecida com `forget`. Ao parar, o daemon fecha os streams de `subscribe` e `attach` abertos: os clientes veem EOF.
+
+Cada mensagem é um frame: `u32` big-endian com o tamanho (tipo + carga), um byte de tipo e a carga. Tipo `0` é JSON de controle; tipo `1` são bytes crus de terminal. O limite de um frame é 4 MiB. A versão do protocolo (`protocol_version`) continua 1: nada foi publicado ainda. A biblioteca `agent-client` (`crates/agent-client`) encapsula tudo isso: `list`, `start`, `stop`, `kill`, `forget`, `subscribe` e `attach`. Os tipos ficam em `crates/agent-proto`.
+
+Detalhes da biblioteca:
+
+* `Client::connect` desiste do handshake `Hello` após 5 s (`connect_with_timeout` aceita outro prazo); depois disso as chamadas bloqueiam, a não ser que se use `set_timeout`.
+* `Subscription` itera `Result<SubscriptionEvent>`, onde `SubscriptionEvent` é `Session(SessionInfo)` ou `Removed(String)`. `subscription.closer()` devolve um handle (`SubscriptionCloser::close`) que fecha o stream de outra thread: o iterador acorda e termina. O fim do stream (daemon parou ou handle fechado) é `None`, não erro.
+* `AttachWriter::close` fecha a conexão e acorda um `AttachReader` bloqueado.
+* `agent_cli::attach::attach(socket, id, AttachOptions{detach_key, clear_screen})` é o attach completo para quem embute a lógica (como a TUI).
+
+## App nativo (GTK4)
+
+O `automacli-gtk` (`crates/agent-gtk`) é um painel nativo em GTK4 puro para as sessões do daemon: lista ao vivo (sem polling), detalhes da sessão, notificações e as ações de parar, matar, esquecer e iniciar agentes. Não há terminal embutido: o botão "Abrir terminal" abre um emulador externo rodando `automacli-agent attach <id>`.
+
+O binário vem no release x64 (veja [Instalar](#instalar)). Para compilar do código-fonte, precisa dos headers do GTK 4, por exemplo `libgtk-4-dev` no Debian/Ubuntu; o Arch já traz no pacote `gtk4`:
+
+```sh
+cargo install --path crates/agent-gtk --locked   # instala ~/.cargo/bin/automacli-gtk
+automacli-gtk [--socket <caminho>]               # ou AUTOMACLI_AGENT_SOCK
+```
+
+O app é de instância única: abrir de novo apenas traz a janela existente. Fechar a janela só a esconde (as sessões vivem no daemon e o processo segue entregando notificações); `Ctrl+Q` encerra o app. O arquivo `system/io.github.gustavo210.automacli.Agents.desktop` é um atalho de menu opcional; nada o instala automaticamente.
+
+| Atalho | Ação |
+|---|---|
+| `Enter` / `Ctrl+T` | Abrir terminal na sessão selecionada |
+| `Ctrl+N` | Novo agente: escolha uma ou mais tasks e um prompt opcional |
+| `Ctrl+S` | Parar a sessão (pede confirmação) |
+| `Ctrl+K` | Matar a sessão (pede confirmação) |
+| `Delete` | Esquecer uma sessão encerrada |
+| `Ctrl+W` | Ir para a próxima sessão esperando você |
+| `Ctrl+F` | Buscar por nome ou branch |
+| `F5` | Atualizar (ou reconectar ao daemon) |
+| `Ctrl+?` / `F1` | Janela de atalhos |
+| `Ctrl+Q` | Sair |
+
+**Fan-out.** No diálogo de novo agente, marque várias tasks: o mesmo prompt vai para todas. O daemon decide caso a caso; as recusadas (repositório base, branch principal, limite de sessões, pouca memória) aparecem numa janela com o motivo. As tasks vêm do monitor (`http://localhost:7777`, ou `AUTOMACLI_MONITOR_PORT`); com o monitor offline, o app varre o `clonePath` do `~/.config/automacli/config.json` (padrão `~/tasks`). `task-base-*` e a branch `main` nunca aparecem.
+
+**Detalhes.** Para a sessão selecionada o painel mostra task, branch, ciclo de vida e PR (se o monitor responder), além de `git diff --stat` e `git log --oneline` contra `origin/main` (ou `main`), calculados fora da thread da interface e guardados em cache por 15 s.
+
+**Terminal.** Por padrão o app tenta `alacritty -e` e, se não existir, `konsole -e`. Para usar outro, defina `terminal` (lista de argv) em `~/.config/automacli/agents.json`; o app lê só essa chave e o daemon ignora-a:
+
+```json
+{ "terminal": ["foot", "--"] }
+```
+
+O app acrescenta `automacli-agent attach <id>` (e `--socket` quando o socket não é o padrão). O `automacli-agent` é procurado ao lado do `automacli-gtk` e, depois, no `PATH`.
+
+**Notificações.** O app envia uma notificação do desktop (`gio::Notification`, serviço `org.freedesktop.Notifications`) quando uma sessão passa para `waiting_input`, termina um turno (`idle`, depois de trabalhar) ou encerra (`exited`). Cada mudança de status notifica uma vez só; a lista inicial não notifica. Clicar na notificação ativa o app e seleciona a sessão (`app.select-session`).
+
+**Daemon offline.** Um aviso no topo explica o erro e o app reconecta sozinho com espera crescente (1, 2, 4, 8 e depois 10 s); "Tentar agora" ou `F5` pula a espera. Erros do daemon aparecem como aviso temporário, nunca derrubam o app.
+
+**Renderização.** O app usa o renderizador por software do GTK (`GSK_RENDERER=cairo`) por padrão: some o contexto de GPU e o consumo cai de ~180 MB para ~57 MB. Defina `GSK_RENDERER` para escolher outro.
+
+Limitações: sem terminal embutido (o GTK4 puro não tem widget de terminal e o projeto não depende de `vte4`); a idade das sessões é atualizada a cada 30 s.
+
+## Monitor, API e MCP
+
+O monitor conversa com o daemon pelo mesmo socket (`AUTOMACLI_AGENT_SOCK` muda o caminho): segura uma inscrição (`subscribe`) que reconecta sozinha, com espera crescente (0,5 s até 30 s), e mantém as sessões em memória. Cada sessão é associada à task pelo `task_dir` (comparado por `realpath`).
+
+### Offline primeiro
+
+O monitor não depende do daemon. Com o `automacli-agent` parado:
+
+* todas as rotas de leitura respondem como antes; cada task traz `agents: []` e a resposta traz `agentd: "down"`;
+* as rotas e ferramentas que escrevem (iniciar, parar, matar, esquecer) respondem `503` com `{"error": {"code": "agentd_down", ...}}`;
+* `remove_task` funciona como sempre (sem daemon, não há sessão a proteger).
+
+Quando o daemon volta, o monitor reconstrói o estado pelo snapshot da inscrição, sem reiniciar.
+
+### Rotas HTTP
+
+| Método | Rota | O que faz |
+|---|---|---|
+| `GET` | `/api/branches`, `/api/branches/:dirName` | Ganham `agents` em cada task (`id`, `name`, `status`, `updatedAt` ISO, `attachedClients`, `exitCode`) e `agentd` na raiz. Os campos antigos não mudam. Sessão viva aparece em `lifecycle.blockers` (e `canDelete` vira `false`). |
+| `GET` | `/api/agents` | `{data: {agentd, sessions}}`; cada sessão traz também `agent`, `branch`, `taskDir`, `dirName`, `pid`, `createdAt`. |
+| `GET` | `/api/agents/stream` | SSE: `snapshot` ao conectar, depois `session` (uma sessão que mudou), `removed` (`{id}` de uma sessão esquecida com `forget`, por qualquer cliente) e `state` (`{agentd}` quando o daemon cai ou volta). |
+| `POST` | `/api/agents` | Corpo `{dirName | taskDir, prompt?, name?}`. `201` com a sessão. Só aceita diretórios que o monitor conhece como task. |
+| `POST` | `/api/agents/:id/stop` | Pede ao agente para encerrar. |
+| `POST` | `/api/agents/:id/kill` | Mata o processo. |
+| `DELETE` | `/api/agents/:id` | Esquece a sessão (só `exited`/`lost`). |
+
+Os erros vêm como `{"error": {"code", "message"}}`:
+
+| Status | Códigos |
+|---|---|
+| `422` | `bad_request`, `task_not_found`, `base_repo_forbidden`, `main_branch_forbidden`, `agent_not_found`, `spawn_failed` |
+| `409` | `limit_reached`, `low_memory`, `session_not_running`, `session_running` |
+| `404` | `session_not_found` |
+| `503` | `agentd_down`, `agentd_timeout`, `agentd_protocol`, `protocol_mismatch` |
+
+A autenticação é a de sempre: da própria máquina, livre; de fora, token, e as rotas que escrevem exigem aparelho com escopo de controle. `GET /api/agents` e o stream só pedem token.
+
+`POST /api/tasks/:dirName/remove` recusa (`409`) se a task tem sessão viva (`starting`, `running`, `waiting_input`, `idle`). Sessões `exited` e `lost` não bloqueiam.
+
+### Ferramentas MCP
+
+| Ferramenta | Parâmetros | O que faz |
+|---|---|---|
+| `list_agents` | `task?` | Sessões e `agentd`. Com o daemon parado, `{agentd: "down", agents: []}`. |
+| `start_agent` | `dirName`, ou `branch` + `repo`; `prompt?`, `name?` | Inicia um agente numa task que já existe. |
+| `stop_agent` | `id`; `force?` | Pede para encerrar; `force` mata. |
+| `fan_out_agents` | `repo`, `branches` (1 a 8), `prompt`; `from?` | Para cada branch: cria a task se não existir (como `create_task`) e inicia o agente. Devolve `{started, notStarted, results}`, e cada item é `{branch, dirName, sessionId}`, `{branch, dirName?, error: {code, message}}` ou `{branch, notStarted: true, reason}`. |
+
+O `fan_out_agents` trabalha em ordem e para no primeiro `low_memory`, `limit_reached` ou `agentd_down`: as branches seguintes não são criadas nem iniciadas e voltam como `notStarted`. Com o daemon parado, nenhuma task é criada. Não inicia um segundo agente numa task que já tem um vivo (`already_running`) e recusa `main`/`master`.
+
+`remove_task` (e a rota HTTP equivalente) recusa a task com sessão viva e diz quais são. Com `force=true`, manda `stop` a cada uma e espera até 15 s que saiam; se alguma não sair, nada é apagado (use `stop_agent` com `force` e tente de novo). `get_task` e `list_tasks` trazem `agents`, e as sessões vivas entram em `lifecycle.blockers`.
+
+Agentes nunca rodam no repo base: o monitor recusa antes e o daemon recusa de novo.
+
+## Limitações do MVP
+
+* Sem retomada: se o daemon cai, as sessões viram `lost`; o Claude Code não é reiniciado automaticamente.
+* Parar o daemon encerra os agentes (veja acima).
+* Entrada de todos os clientes anexados é aceita sem controle de quem "tem a vez".
+* Sem autenticação além da permissão do socket (`0600`, mesmo usuário).
+* Só o agente `claude` é suportado.
+* O histórico completo da saída é um log bruto; a rolagem do `attach` é a do seu terminal, não a do daemon.
+* O prompt inicial vai ao `claude` depois de `--`, então um prompt que começa com `-` funciona. Um prompt igual ao nome de um subcomando do Claude Code (por exemplo `doctor`) não foi testado.
+* Um cliente que não consome a saída é desconectado com o erro `slow_client`.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/solucao-de-problemas.md
+---
+
+# Solução de problemas
+
+Comece sempre por `automacli profile` dentro da task: ele mostra qual arquivo de perfil está valendo e a porta de cada serviço.
+
+## "port is already allocated" ao subir a stack
+
+| Causa provável | Como conferir | Correção |
+|---|---|---|
+| O override não está sendo carregado | `docker compose config` não mostra as portas do slot | Com `-f` explícito, o Compose ignora o override: liste o Makefile/script em `compose.wireInto` ou acrescente `-f docker-compose.override.yml`. |
+| A stack compartilhada está parada | `automacli shared status` mostra `parado` | `automacli shared up`. Com o monitor rodando ela volta sozinha em até um minuto ([autostart](monitor.md#servicos-compartilhados-sempre-no-ar)). |
+| O serviço deveria ser compartilhado e não está no perfil | `automacli profile` não o marca como compartilhado | Adicione-o a `shared.services`. |
+| Duas portas colidem depois do deslocamento | Tabela de `automacli profile` com portas repetidas | Aumente `slots.offset`. |
+| `port is already allocated` ao subir a stack temporária de um script no repo base | Outro slot publica uma porta igual à do slot 0 (ex.: `adm-api` do slot 8 na `8808`) | Pare a stack daquele slot enquanto o script roda. Tasks criadas com a versão atual já não recebem slots que colidem. |
+
+## "all predefined address pools have been fully subnetted"
+
+O Docker reserva uma sub-rede para cada projeto compose e, por padrão, só tem 31. Cada slot usa uma, e comandos rodados sem `-p` fora da raiz da task (ou com `compose.projectNameEnv: false`) criam mais uma com o nome do diretório, que fica para trás depois do `run --rm`.
+
+Para liberar na hora, remova as redes que nenhum container usa:
+
+```sh
+docker network prune
+```
+
+Para não voltar a acontecer, aumente os pools em `/etc/docker/daemon.json` e reinicie o Docker:
+
+```json
+{
+  "default-address-pools": [{"base": "172.16.0.0/12", "size": 24}]
+}
+```
+
+Isso dá 4096 redes de 254 endereços e tira o Docker da faixa `192.168.x`, que costuma colidir com a rede local. O `scripts/install-system-limits.sh` já grava essa chave quando o `daemon.json` ainda não define `default-address-pools`; se já definir, ajuste à mão. Redes existentes mantêm a sub-rede antiga até serem recriadas.
+
+## `automacli profile` não mostra nenhuma porta
+
+* `compose.files` aponta para arquivos que não existem nesse diretório.
+* As portas não têm host fixo (`"3000"` sozinho) ou são faixas; declare-as em `ports.services`.
+* A porta de host vem de uma variável sem valor (`${API_PORT}:3000`): sem `.env`, nem o `docker compose config` nem a leitura direta do YAML conseguem resolvê-la. Crie o `.env` ou declare essas portas em `ports.services`.
+
+## A aplicação ainda chama a porta antiga
+
+O override só muda o Docker. A porta está escrita em algum arquivo que não entrou em `rewrite`:
+
+```sh
+grep -rn ':4000' --include='.env*' --include='package.json' .
+```
+
+Acrescente o arquivo a uma regra de [`rewrite`](perfil.md#rewrite). Se a porta é de um processo fora do compose, inclua-a em `ports.extra`. A reescrita acontece no `clone`; em uma task já criada, ajuste o arquivo à mão.
+
+## A task subiu com o banco vazio
+
+* O serviço de banco não está em `shared.services`, então cada task tem o seu.
+* O volume não está em `shared.volumes`.
+* `compose.projectName` difere do nome com que a sua stack principal roda. Os volumes compartilhados se chamam `<projectName>_<volume>`: confira com `docker volume ls`.
+
+## Todas as tasks perderam o banco ou o DNS de uma vez
+
+Os compartilhados estavam rodando dentro de uma task que foi parada (perfis com `shared.host: first-task`, ou stacks criadas antes da stack compartilhada). Confira com `automacli shared status` e suba a partir do repo base com `automacli shared up`, que move o que ainda estiver em alguma task.
+
+## `QueueDoesNotExist` depois de reiniciar a máquina (ou o ElasticMQ)
+
+As filas por slot (`marketplace-api-slot4`, `gerar-pagamento-slot4.fifo`) são criadas pela API e vivem na memória do ElasticMQ compartilhado: quando o container reinicia, só as do `queues.conf` voltam. `automacli shared status` mostra quantas faltam; `automacli shared up` (ou `--all`) recria todas. Com o monitor rodando e `shared.autostart` ligado, isso acontece sozinho em até um minuto.
+
+## O monitor mostra a task sem containers
+
+O projeto compose em execução não é o registrado no `.slot`. Isso acontece quando a stack foi iniciada com outro `-p` ou sem `COMPOSE_PROJECT_NAME`. Compare `cat .slot` com `docker compose ls`.
+
+## Cada task parece ocupar o disco inteiro de novo
+
+`du` e gerenciadores de arquivos mostram o tamanho aparente, que conta de novo os blocos compartilhados pelo reflink. Para ver o que cada task ocupa de fato:
+
+```sh
+btrfs filesystem du -s ~/tasks/task-*/
+```
+
+A coluna `Exclusive` é o que você recupera apagando a task. O [monitor](monitor.md#disco-aparente-e-real) mostra os dois números. O que faz uma task crescer é o que ela gera depois do clone: dependências reinstaladas e builds deixam de ser compartilhados.
+
+## O clone não usou reflink
+
+`cp --reflink` só funciona em Btrfs, XFS (com reflink habilitado) e APFS, com origem e destino no mesmo sistema de arquivos; em Btrfs o automacli prefere um snapshot do repo base. Sem reflink ele cai para `git clone --reference`, que reaproveita os objetos do repo base mas não traz as dependências instaladas. `automacli doctor` mostra a estratégia escolhida e por que as outras foram descartadas.
+
+## Um serviço parou de responder sem erro aparente
+
+Sintomas típicos: `502` no load balancer, container que reinicia sozinho, teste que termina com `Killed` ou código 137. Verifique se ele foi morto por falta de memória:
+
+```sh
+automacli oom --since 1h
+```
+
+Se aparecer na lista, veja [como ler o motivo](isolamento.md#saber-o-que-foi-morto).
+
+## Containers presos em "Restarting"
+
+Workers que dependem de um serviço compartilhado reiniciam em laço quando ele cai. Pare-os e suba a stack que hospeda os serviços compartilhados primeiro:
+
+```sh
+docker ps -aq --filter status=restarting | xargs -r -n 1 docker stop
+```
+
+## Perfil inválido
+
+A mensagem aponta o campo. Erros comuns: indentação do YAML, `mode` de `rewrite` diferente de `env`, `cli-flags` ou `urls`, e portas fora do formato `host:container`.
+
+## Owner ou repositório identificados errado
+
+O automacli lê `owner` e `repo` do `.slot` da task; sem `.slot`, do remoto `origin`; sem remoto, deduz do nome `task-<branch>-<owner>-<repo>`, o que falha quando owner ou repo têm hífen. Confira com `cat .slot` e `git remote get-url origin`.
+
+---
+
+---
+url: https://gustavo210.github.io/automacli-releases/releases.md
+---
+
+# Releases e CI/CD
+
+O automacli é distribuído como um **executável Linux autocontido** e como pacotes `.deb`, `.rpm` e `PKGBUILD`, publicados nos [GitHub Releases do repositório `automacli-releases`](https://github.com/Gustavo210/automacli-releases/releases), que é público e também hospeda esta documentação. O código continua no repositório `automacli`, privado. Ele não está no npm.
+
+O executável é um tarball com a CLI compilada, as dependências, o próprio Node.js e os binários Rust (`automacli-agent`, `automacli-tui`, o monitor `automacli-monitord` e, só no x64, `automacli-gtk`) em `bin/`. Quem instala não precisa ter Node na máquina.
+
+## Instalar a partir de um release
+
+```sh
+curl -fsSL https://github.com/Gustavo210/automacli-releases/releases/latest/download/install.sh | bash
+```
+
+O instalador detecta a arquitetura (x64 ou arm64), confere o SHA-256, extrai em `~/.local/share/automacli` e cria o link `~/.local/bin/automacli` e os dos binários dos agentes (um arquivo comum com o mesmo nome em `~/.local/bin` é trocado pelo link). Rodar de novo atualiza para a última versão.
+
+| Quero... | Como |
+|---|---|
+| Uma versão específica | `bash install.sh v0.2.0` |
+| Outro diretório | `AUTOMACLI_HOME=/opt/automacli AUTOMACLI_BIN=/usr/local/bin bash install.sh` |
+| Instalar de outro repositório de releases | `AUTOMACLI_REPO=usuario/automacli-releases bash install.sh` |
+| Desinstalar | `rm -rf ~/.local/share/automacli ~/.local/bin/automacli` |
+
+O repositório de distribuição é público, então o `curl` acima funciona sem autenticação. Se um dia ele passar a ser privado, use o GitHub CLI autenticado, que o instalador detecta sozinho:
+
+```sh
+gh release download --repo Gustavo210/automacli-releases --pattern install.sh --output - | bash
+```
+
+### Pacotes e repositórios para distribuições
+
+Cada release traz pacotes prontos e atualiza dois repositórios servidos pelo GitHub Pages do `automacli-releases`:
+
+| Distribuição | Como instalar |
+|---|---|
+| Debian, Ubuntu e derivados | Repositório apt em `https://gustavo210.github.io/automacli-releases/apt` (suite `stable`, componente `main`, `amd64` e `arm64`), com `automacli.sources` e a chave `automacli.gpg` prontos |
+| Fedora, RHEL, openSUSE | Repositório rpm em `https://gustavo210.github.io/automacli-releases/rpm/<arch>`, com `automacli.repo` e `RPM-GPG-KEY-automacli`; RPMs e `repomd.xml` assinados |
+| Arch, Manjaro | Pacote `automacli-bin` no AUR, enviado pelo release quando a chave SSH da conta está configurada |
+
+Os comandos prontos estão em [Instalação › Pela sua distribuição](instalacao.md#pela-sua-distribuicao). Os
+repositórios guardam as três últimas versões de cada pacote; cada release também anexa os pacotes avulsos, com nome
+estável (`automacli_amd64.deb`, `automacli.x86_64.rpm`) e com versão (`automacli_0.2.0_amd64.deb`,
+`automacli-0.2.0-1.x86_64.rpm`), o `PKGBUILD`, o `.SRCINFO` e a chave pública.
+
+Os pacotes instalam em `/opt/automacli` com o comando em `/usr/bin/automacli` e os binários dos agentes em `/usr/bin`
+(links para `/opt/automacli/bin`), mais a unit `/usr/lib/systemd/user/automacli-agentd.service` (nada a habilita).
+Declaram `git` como dependência e recomendam Docker e, no x64, o GTK4 (`libgtk-4-1 (>= 4.10)` no deb, `gtk4` no rpm,
+`optdepends` no AUR), que só o `automacli-gtk` usa. Têm o mesmo conteúdo do tarball; a diferença é que o gerenciador de pacotes cuida de atualizar e
+remover.
+
+### Instalação manual
+
+```sh
+tar -xzf automacli-linux-x64.tar.gz -C ~/.local/share
+ln -s ~/.local/share/automacli/bin/automacli ~/.local/bin/automacli
+```
+
+## Para quem mantém o projeto
+
+As seções abaixo descrevem como as releases são produzidas. Elas valem para quem tem acesso ao repositório do código, que é privado; quem só instala o automacli não precisa delas.
+
+## Pipelines
+
+Os três ficam em `.github/workflows/`.
+
+| Workflow | Dispara em | O que faz |
+|---|---|---|
+| `ci.yml` | push na `main` e pull requests | Instala as dependências, compila e roda os testes. |
+| `release.yml` | push de uma tag `v*` ou manual, informando a tag | Compila os binários Rust (job `rust-binaries`, Rust 1.79.0, em paralelo com o resto), compila, testa, inclui os binários em `bin/` dos tarballs (`packaging/add-rust-binaries.sh`), empacota para `linux-x64` e `linux-arm64`, gera `.deb`, `.rpm` (assinado) e `PKGBUILD`, instala o `.deb` num Ubuntu e o `.rpm` num Fedora limpos, publica o release, atualiza os repositórios apt e rpm na `gh-pages` do `automacli-releases`, testa a instalação por eles e, com a chave do AUR, envia o `PKGBUILD`. |
+| `docs.yml` | push na `main` que toque `docs/**`, ou manual | Compila o site VitePress de `docs/` e publica na branch `gh-pages` do `automacli-releases`, com o mesmo `RELEASES_TOKEN`. |
+
+```mermaid
+flowchart LR
+    A[git push origin v0.2.0] --> B[Confere tag × package.json]
+    B --> C[Build + testes]
+    C --> D[oclif pack tarballs]
+    R[Rust: agent, tui, gtk] --> D2[Binários em bin/ dos tarballs]
+    D --> D2
+    D2 --> P[nfpm: .deb, .rpm, PKGBUILD]
+    P --> E[Instala o .deb num Ubuntu limpo<br/>e executa o binário empacotado]
+    E --> F[GitHub Release<br/>tarballs, pacotes, SHA256SUMS, install.sh]
+```
+
+Cada release contém:
+
+| Arquivo | Conteúdo |
+|---|---|
+| `automacli-linux-x64.tar.gz` | Executável para Intel/AMD de 64 bits. |
+| `automacli-linux-arm64.tar.gz` | Executável para ARM de 64 bits. |
+| `SHA256SUMS` | Checksums dos tarballs, dos pacotes e do `PKGBUILD`. |
+| `install.sh` | Instalador. |
+| `automacli_{amd64,arm64}.deb` e `automacli_<versão>_{amd64,arm64}.deb` | Pacote Debian/Ubuntu, com nome estável e com versão. |
+| `automacli.{x86_64,aarch64}.rpm` e `automacli-<versão>-1.{x86_64,aarch64}.rpm` | Pacote Fedora/RHEL/openSUSE, com nome estável e com versão. |
+| `PKGBUILD`, `.SRCINFO` | Pacote `automacli-bin` para o AUR. |
+
+Os nomes não levam versão, para que `releases/latest/download/<arquivo>` aponte sempre para o mais recente.
+
+## Publicar uma versão
+
+A release numerada leva os tarballs, os pacotes `.deb`/`.rpm`, `PKGBUILD`, `SHA256SUMS`, `install.sh` e uma cópia do APK do app Android (`automacli-app.apk`, o mesmo da release rolante `app-latest`, que o workflow *App Android* mantém a cada merge na `main`; veja [App para o telefone](app.md)).
+
+```sh
+npm version 0.2.0 --no-git-tag-version     # atualiza o package.json
+git commit -am "chore: versão 0.2.0"
+git tag v0.2.0
+git push origin main v0.2.0
+```
+
+O workflow roda no repositório `automacli` (build, testes e empacotamento) e publica o release no `automacli-releases`, criando lá a tag de mesmo nome. As notas são geradas a partir dos commits do `automacli` e terminam com o link para o código-fonte da tag.
+
+Além do token, o environment `RELEASES_TOKEN` guarda `PACKAGES_GPG_PRIVATE_KEY`, a chave GPG (armored, sem senha) que
+assina os RPMs e os índices dos repositórios apt e rpm; sem ela o release falha com erro explícito. Opcionalmente,
+`AUR_SSH_PRIVATE_KEY` (e `AUR_USERNAME`, `AUR_EMAIL`), a chave SSH de uma conta no AUR com o pacote `automacli-bin`:
+com ela o release envia o `PKGBUILD` e o `.SRCINFO` ao AUR; sem ela, esse passo é pulado e o envio é manual. Os
+repositórios apt e rpm vivem em `/apt` e `/rpm` da branch `gh-pages`, ao lado do site; o `docs.yml` os preserva ao
+republicar a documentação, e os dois workflows compartilham o grupo de concorrência `gh-pages` para não se atropelarem.
+
+Para isso o workflow usa o secret `RELEASES_TOKEN`: um fine-grained PAT com `Contents: Read and write` no `automacli-releases`, guardado no **environment** `RELEASES_TOKEN` do `automacli` (o job declara `environment: RELEASES_TOKEN`; sem isso o secret chega vazio e o passo de publicação falha com erro explícito). O `automacli-releases` precisa ter ao menos um commit, porque um release não pode ser criado em repositório vazio.
+
+O workflow recusa a tag se ela não bater com a versão do `package.json`. Para republicar uma tag existente (por exemplo, depois de corrigir o workflow), use **Actions → Release → Run workflow** e informe a tag; os arquivos e as notas do release são substituídos.
+
+## Gerar o executável e os pacotes localmente
+
+```sh
+pnpm build
+pnpm exec oclif pack tarballs --targets linux-x64,linux-arm64 --no-xz
+mkdir -p release && for a in x64 arm64; do mv dist/automacli-v*-linux-$a.tar.gz release/automacli-linux-$a.tar.gz; done
+# binários Rust (arm64 sem o gtk); copie os de cargo build --release para rust-bin/
+packaging/add-rust-binaries.sh release/automacli-linux-x64.tar.gz rust-bin/automacli-agent rust-bin/automacli-tui rust-bin/automacli-monitord rust-bin/automacli-gtk
+packaging/add-rust-binaries.sh release/automacli-linux-arm64.tar.gz rust-bin-arm64/automacli-agent rust-bin-arm64/automacli-tui rust-bin-arm64/automacli-monitord
+packaging/build-packages.sh 0.1.0 release     # precisa do nfpm (https://nfpm.goreleaser.com)
+```
+
+### Binários Rust no release
+
+O job `rust-binaries` compila o workspace `crates/` com o toolchain 1.79.0 em três matrizes: `x64` (agent e tui, em
+`ubuntu-22.04`, para a glibc 2.35 rodar em distribuições mais antigas), `x64-gtk` (o `automacli-gtk`, em `ubuntu-24.04`,
+porque precisa de `libgtk-4-dev` 4.10 ou mais novo) e `arm64` (agent e tui, cross-compilados com `gcc-aarch64-linux-gnu`; o
+GTK4 não é cross-compilado, então o arm64 não traz o `automacli-gtk`). Os binários viram artefatos do workflow; o job
+`release` os coloca em `bin/` de cada tarball **antes** de gerar os pacotes e de testá-los, e os `.deb`/`.rpm`/PKGBUILD
+herdam o conteúdo. O `build-packages.sh` falha se o tarball não traz o `automacli-agent`. Os testes do release rodam
+`automacli-agent --version`, `automacli-monitord --version` e `automacli-tui` no tarball, no `.deb` (Ubuntu), no `.rpm` (Fedora) e nos repositórios
+publicados; o arm64 só tem a arquitetura conferida, porque o runner é x64. Para republicar uma tag antiga com
+**Run workflow**, a tag precisa conter `crates/` e `packaging/add-rust-binaries.sh`.
+
+## Por que um tarball e não um arquivo único
+
+A CLI usa oclif, que descobre os comandos lendo o diretório `dist/commands` em tempo de execução, e é escrita em ES Modules. As ferramentas que produzem um único arquivo executável (Node SEA, `bun build --compile`) exigem todo o código em um bundle estático, o que não combina com essa descoberta dinâmica. O tarball com o Node embutido é o formato suportado pelo próprio oclif e entrega o mesmo resultado prático: baixar, extrair e executar, sem instalar nada antes.
