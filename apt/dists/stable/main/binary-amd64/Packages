@@ -20,19 +20,19 @@ License: MIT
 
 Package: automacli
 Architecture: amd64
-Version: 0.8.2
+Version: 0.11.0
 Priority: optional
 Section: devel
 Maintainer: Gustavo210 <noreply@github.com>
-Installed-Size: 174443
+Installed-Size: 175414
 Depends: git
 Recommends: docker-ce | docker.io, libgtk-4-1 (>= 4.10)
-Filename: pool/main/a/automacli/automacli_0.8.2_amd64.deb
-Size: 58565638
-MD5sum: 7165fdbe5deb50c64a3440c8ff57a570
-SHA1: 2c02228c8938929be01881ced60279fd0b3dd5f5
-SHA256: 1b3fb54b66589c3f8a6709ab9e9d9ad83a0b116a9fde750de7a427e4dc8ee4fb
-SHA512: b9cb73547ad24dcffea27f629f46c19b4d4eb5dcc13beabb8b95ba81ef2d4bd95a45b4b428b1c8c9e3f72cdd47f6d9335ce00fdce4cdecfb455fcb08b12b29ba
+Filename: pool/main/a/automacli/automacli_0.11.0_amd64.deb
+Size: 58961926
+MD5sum: 77ccf57aa05bcaeb024b23f231759ac4
+SHA1: c0b7c0ba1b8b3dafcd1f22852781bc78a9df4eb6
+SHA256: ab6d1a7ef36f72385553de0565343dcaba6f439ff613ace04b7d7b9e7d955a84
+SHA512: db43e782aa1bafabe81dc4ca207414acb2eb926855851ad6261ca2c60745954fc93c2ef5c2a765829d27d64d3311dd84309b772915916c83b9614dc729c6f1ef
 Homepage: https://github.com/Gustavo210/automacli-releases
 Description: Várias branches do mesmo repositório lado a lado, cada uma com sua stack
  Docker isolada em portas próprias. Traz o Node.js embutido.
